@@ -3,13 +3,24 @@ import socket
 import argparse
 import threading
 import webbrowser
-import time
 from pathlib import Path
 from typing import Optional
 
 from spectra.hardware import HardwareInspector
 from spectra.compressor import SpectraCompressor
 from spectra.orchestrator import Spectra
+
+def _configure_stdio():
+    """Keep model output printable when stdout is redirected on Windows.
+
+    A piped stdout inherits the locale codec (cp1252), which cannot encode
+    most model output; a finished generation must not die on the print.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
 
 def find_available_port(default_port: int = 7860, max_tries: int = 20) -> int:
     for p in range(default_port, default_port + max_tries):
@@ -76,20 +87,17 @@ def launch_ui_server(
         except Exception as e:
             print(f"[SPECTRA] Notice: Could not pre-load model: {e}")
 
-    # Launch browser thread
+    # Open the dashboard once the server has bound its port
     if not no_browser:
-        def _open():
-            time.sleep(1.2)
-            try:
-                webbrowser.open(f"http://{host}:{chosen_port}")
-            except Exception:
-                pass
-            threading.Thread(target=_open, daemon=True).start()
+        opener = threading.Timer(1.2, lambda: webbrowser.open(f"http://{host}:{chosen_port}"))
+        opener.daemon = True
+        opener.start()
 
     # Run FastAPI via Uvicorn
     uvicorn.run("spectra.server:app", host=host, port=chosen_port, log_level="info")
 
 def main():
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         prog="spectra",
         description="SPECTRA: Model Compression & GPU Serving Engine"

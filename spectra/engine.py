@@ -23,7 +23,10 @@ try:
 except ImportError:
     Cache, DynamicCache, QuantizedLayer, QuantizedCache = object, object, object, object
 
-from spectra.kernels import fused_w4a16_gemv_hdsq, batched_w4a16_gemm
+try:
+    from spectra.kernels import fused_w4a16_gemv_hdsq, batched_w4a16_gemm
+except ModuleNotFoundError:  # no Triton wheels here; use the torch fallback
+    from spectra.kernels_torch import fused_w4a16_gemv_hdsq, batched_w4a16_gemm
 from spectra.hardware import HardwareInspector, HardwareProfile, ExecutionPlan
 
 MAGIC_HEADER = b"TRDC4B01"
