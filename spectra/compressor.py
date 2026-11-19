@@ -403,6 +403,12 @@ class SpectraCompressor:
         """
         t0 = time.time()
         model_path = Path(model_id_or_path)
+        if not model_path.exists():
+            # Windows rewrites "org/name" to "org\name", which the Hub rejects
+            # as an invalid repo id: resolve ids to a local snapshot first.
+            from huggingface_hub import snapshot_download
+            hub_id = str(model_id_or_path).replace("\\", "/")
+            model_path = Path(snapshot_download(hub_id))
         output_path = Path(output_file)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
