@@ -125,7 +125,7 @@ def main():
     parser_comp.add_argument("--trust-remote-code", action="store_true", help="Allow custom modeling code execution from model repos")
 
     # Command: run
-    parser_run = subparsers.add_parser("run", help="Serve a model and generate text via GPU")
+    parser_run = subparsers.add_parser("run", help="Serve a model and stream generated text")
     parser_run.add_argument("--model", type=str, required=True, help="Path to .trdc container or model directory")
     parser_run.add_argument("--prompt", type=str, default="Solve 3x + 15 = 42 step-by-step.", help="Input prompt")
     parser_run.add_argument("--max-tokens", type=int, default=1024, help="Max tokens to generate (default: 1024)")
@@ -167,24 +167,35 @@ def main():
     elif args.command == "run":
         engine = Spectra.serve(args.model, trust_remote_code=getattr(args, "trust_remote_code", False))
 
-        # Format with chat template if available
-        prompt = args.prompt
-        tok = engine.tokenizer
-        if tok is not None and hasattr(tok, 'apply_chat_template') and getattr(tok, 'chat_template', None):
-            try:
-                messages = [{"role": "user", "content": prompt}]
-                prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-            except Exception:
-                pass
-
         print(f"\n[Prompt]: {args.prompt}")
-        res = engine.generate(prompt, max_new_tokens=args.max_tokens)
         print("\n" + "=" * 80)
         print("SPECTRA GENERATED RESPONSE:")
         print("=" * 80)
-        print(res.text)
+
+        # Stream as tokens are produced: prefill and the first decode step take
+        # seconds on CPU, and a silent terminal is indistinguishable from a hang.
+        # The engine applies the chat template itself, so the prompt goes in raw.
+        prompt_tokens = 0
+        generated = 0
+        final = {}
+        for chunk in engine.generate_stream(prompt=args.prompt, max_new_tokens=args.max_tokens):
+            prompt_tokens = chunk.get("prompt_tokens", prompt_tokens)
+            generated = chunk.get("generated_count", generated)
+            text = chunk.get("token")
+            if text:
+                sys.stdout.write(text)
+                sys.stdout.flush()
+            if "final_decode_tok_per_sec" in chunk:
+                final = chunk
+
+        print()
         print("=" * 80)
-        print(f"Summary: {res.summary()}")
+        print(
+            f"Prompt: {prompt_tokens} tokens | Generated: {generated} tokens | "
+            f"Decode Speed: {final.get('final_decode_tok_per_sec', 0.0):.2f} tok/s "
+            f"({final.get('step_latency_ms', 0.0):.2f} ms/tok) | "
+            f"Peak VRAM: {final.get('peak_vram_mb', 0.0):.1f} MB"
+        )
 
         if args.batch_test:
             print("\n[Running Batched Throughput Benchmark (B=2, B=4)]...")
