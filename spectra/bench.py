@@ -48,8 +48,7 @@ def install(engine):
     def project(a, packed_w, scales, zeros, outlier_idx, outlier_w, bias):
         start = time.perf_counter()
         out = original_project(a, packed_w, scales, zeros, outlier_idx, outlier_w, bias)
-        name = "gemv_head" if packed_w.shape[0] >= kt._VOCAB_MIN_ROWS else "gemv_layers"
-        add(name, time.perf_counter() - start, inner=True)
+        add("projections", time.perf_counter() - start, inner=True)
         return out
 
     kt._project = project

@@ -6,10 +6,9 @@ unpacks the group zero points, so only that case is handled.
 
 Expanding the nibbles costs ~8x the packed weight bytes, so a dense matrix is
 built once per weight buffer and reused; that is what makes CPU decoding viable.
-A model's layer weights share an LRU over a byte budget, while the vocabulary
-projection -- read once per token instead of once per layer, and the largest
-single weight in the model -- gets its own slot, or is dequantized a row block at
-a time when even that slot is too small for it.
+All weights share one LRU over a byte budget -- including the vocabulary
+projection, which is read every token and so keeps itself at the front of the
+queue -- and a weight too large to hold is dequantized a row block at a time.
 """
 
 from collections import OrderedDict
@@ -20,20 +19,13 @@ import torch.nn.functional as F
 
 GROUP_SIZE = 32
 # A dense fp32 copy costs 8x the packed weights (a 1.5B model needs ~7 GB). The
-# layer cache is an LRU over a byte budget rather than an all-or-nothing buffer:
-# layer weights are re-read every token, so the working set that fits is kept and
-# only the least recently used entries are dropped to make room.
+# cache is an LRU over a byte budget rather than an all-or-nothing buffer: layer
+# weights are re-read every token, so the working set that fits is kept and only
+# the least recently used entries are dropped to make room.
 _CACHE_LIMIT_BYTES = 8 * 1024 ** 3
-# Second guard for a single layer weight that is simply too big to keep resident.
-_CACHE_ENTRY_LIMIT_BYTES = 1 * 1024 ** 3
-# A vocabulary projection is far wider than it is tall (151936 x 896 on a 0.5B,
-# 152064 x 4096 on a 7B), so its shape identifies it without the engine having to
-# say so. Structurally it is not reused across layers the way the rest of the
-# model is, so it does not belong in the layer LRU where it would evict the whole
-# working set; it gets one dedicated slot instead, and is streamed when even that
-# slot cannot hold it (a 7B head is ~2.5 GB of fp32).
-_VOCAB_MIN_ROWS = 32768
-_HEAD_LIMIT_BYTES = 1536 * 1024 ** 2
+# One weight may not claim more than a quarter of that budget: caching a matrix
+# that large would evict everything else on every pass, so it is streamed instead.
+_MAX_ENTRY_BYTES = _CACHE_LIMIT_BYTES // 4
 # Row blocks are dequantized within about this many bytes, so the fp32 staging
 # buffer stays small and cache-resident no matter how big the matrix is.
 _BLOCK_BYTES = 16 * 1024 ** 2
@@ -41,16 +33,10 @@ _BLOCK_BYTES = 16 * 1024 ** 2
 # packed tensor keeps its id from being recycled by a later allocation.
 _CACHE: "OrderedDict[int, tuple]" = OrderedDict()
 _CACHE_BYTES = 0
-# The single vocabulary-projection slot: (packed weight, versions, dense fp32).
-_HEAD: Optional[tuple] = None
 
 
 def _block_rows(cols: int) -> int:
     return max(1, _BLOCK_BYTES // max(1, cols * 4))
-
-
-def _is_vocab(rows: int, cols: int) -> bool:
-    return rows >= _VOCAB_MIN_ROWS and rows > cols
 
 
 def _drop(key: int) -> None:
@@ -88,24 +74,15 @@ def _build_dense(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tens
 
 def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor) -> Optional[torch.Tensor]:
     """Dense fp32 copy of the weight, or None when it should be streamed instead."""
-    global _CACHE_BYTES, _HEAD
+    global _CACHE_BYTES
 
     rows, groups = scales.shape
-    cols = groups * GROUP_SIZE
+    if rows * groups * GROUP_SIZE * 4 > _MAX_ENTRY_BYTES:
+        return None
+
     # The version counters catch in-place overwrites, which the engine's
     # offload buffers do between layers.
     versions = (packed_w._version, scales._version, zeros._version)
-
-    if _is_vocab(rows, cols):
-        if rows * cols * 4 > _HEAD_LIMIT_BYTES:
-            return None
-        if _HEAD is not None and _HEAD[0] is packed_w and _HEAD[1] == versions:
-            return _HEAD[2]
-        _HEAD = (packed_w, versions, _build_dense(packed_w, scales, zeros))
-        return _HEAD[2]
-
-    if rows * cols * 4 > _CACHE_ENTRY_LIMIT_BYTES:
-        return None
 
     key = id(packed_w)
     entry = _CACHE.get(key)
