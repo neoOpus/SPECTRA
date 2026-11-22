@@ -1696,24 +1696,28 @@ class SpectraUniversalEngine:
         top_p: float = 0.95,
         top_k: int = 50
     ) -> torch.Tensor:
+        """
+        Temperature -> top-k -> top-p -> multinomial, computed over the k candidates
+        only (k = top_k, or the whole vocabulary when top-k is disabled). Tokens outside
+        that set have exactly zero probability, so sampling among the candidates and
+        mapping the winner back to its real id leaves the distribution unchanged.
+        """
         if temperature <= 0.0:
             return logits.argmax(dim=-1, keepdim=True)
-        scaled = (logits / max(0.01, temperature)).clone()
-        if 0 < top_k < scaled.shape[-1]:
-            v, _ = torch.topk(scaled, min(top_k, scaled.shape[-1]), dim=-1)
-            scaled = torch.where(scaled < v[..., [-1]], torch.tensor(float('-inf'), device=scaled.device, dtype=scaled.dtype), scaled)
+        scaled = logits / max(0.01, temperature)
+        vocab = scaled.shape[-1]
+        k = min(top_k, vocab) if top_k > 0 else vocab
+        values, indices = torch.topk(scaled, k, dim=-1)
         if top_p < 1.0:
-            sorted_logits, sorted_indices = torch.sort(scaled, descending=True, dim=-1)
-            cum_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-            remove_mask = cum_probs > top_p
-            remove_mask[..., 1:] = remove_mask[..., :-1].clone()
-            remove_mask[..., 0] = False
-            sorted_logits[remove_mask] = float('-inf')
-            scaled = sorted_logits.scatter(dim=-1, index=sorted_indices, src=sorted_logits)
-        probs = torch.softmax(scaled, dim=-1)
+            cum_probs = torch.cumsum(torch.softmax(values, dim=-1), dim=-1)
+            # Keep the first candidate that crosses top_p, drop the rest after it.
+            keep = torch.ones_like(cum_probs, dtype=torch.bool)
+            keep[..., 1:] = cum_probs[..., :-1] <= top_p
+            values = values.masked_fill(~keep, float('-inf'))
+        probs = torch.softmax(values, dim=-1)
         if torch.isnan(probs).any():
             return logits.argmax(dim=-1, keepdim=True)
-        return torch.multinomial(probs, num_samples=1)
+        return torch.gather(indices, -1, torch.multinomial(probs, num_samples=1))
 
     def generate(
         self,
