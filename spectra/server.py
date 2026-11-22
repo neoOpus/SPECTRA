@@ -24,6 +24,8 @@ from spectra.hardware import HardwareInspector
 from spectra.compressor import SpectraCompressor
 from spectra.orchestrator import Spectra
 from spectra.engine import SpectraUniversalEngine
+from spectra.model_roots import configured_roots
+from spectra.gguf import describe as describe_gguf, find_files as find_gguf_files
 
 app = FastAPI(title="SPECTRA Inference Engine", version="2.0.0")
 
@@ -476,6 +478,10 @@ def discover_models() -> Dict[str, Any]:
         if env_v and Path(env_v).exists():
             search_dirs.append(Path(env_v))
 
+    # Roots the user configured (config file, SPECTRA_MODEL_ROOTS, --model-root) go
+    # first, so a large HF cache cannot exhaust the per-scan file cap before them.
+    search_dirs = list(configured_roots()) + search_dirs
+
     if os.name == "nt":
         for drive in ["C", "D", "E", "F"]:
             dp = Path(f"{drive}:\\models")
@@ -667,9 +673,41 @@ def discover_models() -> Dict[str, Any]:
             "max_context": 4096
         })
 
+    # 4. GGUF files (llama.cpp, LM Studio, any configured root): listed, never loaded.
+    #    SPECTRA has no GGUF importer, so these entries exist for discovery only.
+    gguf_models = []
+    seen_gguf = set()
+    for s_dir in valid_search_dirs:
+        if len(gguf_models) >= 200:
+            break
+        for gguf_path in find_gguf_files(s_dir):
+            try:
+                info = describe_gguf(gguf_path)
+            except Exception:
+                continue
+            if info is None or info["resolved"] in seen_gguf:
+                continue
+            seen_gguf.add(info["resolved"])
+            gguf_models.append({
+                "id": Path(info["path"]).stem,
+                "name": info["name"],
+                "path": info["path"],
+                "format": "GGUF",
+                "quant": info["quant"],
+                "architecture": info["architecture"],
+                "max_context": info["context_length"] or 0,
+                "num_layers": info["block_count"] or 0,
+                "size_gb": round(info["size_bytes"] / (1024**3), 2),
+                "shards": info["shards"],
+                "loadable": False,
+                "note": "List only: no GGUF importer in SPECTRA"
+            })
+
     return {
         "raw_models": raw_models,
-        "compressed_models": compressed_models
+        "compressed_models": compressed_models,
+        "gguf_models": gguf_models,
+        "model_roots": [str(d) for d in valid_search_dirs]
     }
 
 # =============================================================================

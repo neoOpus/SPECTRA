@@ -480,6 +480,16 @@
           </div>
         </div>
 
+        <!-- Section: Local GGUF Models (llama.cpp, list only) -->
+        <div>
+          <h4 class="font-display font-bold text-sm uppercase tracking-wider mb-3" style="color: var(--text-secondary);">
+            Local GGUF Models (llama.cpp &mdash; list only)
+          </h4>
+          <div id="modal-gguf-models-grid" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div class="text-xs font-mono text-center p-4 text-slate-400">Scanning GGUF files...</div>
+          </div>
+        </div>
+
         <!-- Section: Compressed Containers Ready for Inference -->
         <div>
           <h4 class="font-display font-bold text-sm uppercase tracking-wider mb-3" style="color: var(--text-secondary);">
@@ -1060,6 +1070,30 @@
                     Load & Chat
                   </button>
                 `}
+              </div>
+            </div>
+          `).join('');
+        }
+
+        // GGUF files (llama.cpp and friends): listed, never loaded
+        const ggufEl = document.getElementById('modal-gguf-models-grid');
+        const ggufModels = data.gguf_models || [];
+        if (ggufModels.length === 0) {
+          ggufEl.innerHTML = '<div class="col-span-2 text-center text-xs p-6 text-slate-400 font-mono">No GGUF files found. Point discovery at your llama.cpp folder with ~/.spectra/config.json {"model_roots": [...]} or spectra ui --model-root PATH.</div>';
+        } else {
+          ggufEl.innerHTML = ggufModels.map(g => `
+            <div class="neumorphic-card rounded-2xl p-4 flex flex-col justify-between space-y-3">
+              <div>
+                <div class="flex items-center justify-between mb-1">
+                  <span class="text-[10px] font-mono px-2 py-0.5 rounded-full warm-badge">GGUF ${g.quant}</span>
+                  <span class="text-xs font-mono font-bold" style="color: var(--text-muted);">${g.size_gb} GB</span>
+                </div>
+                <h5 class="font-display font-bold text-sm truncate" style="color: var(--text-primary);" title="${g.path}">${g.name}</h5>
+                <p class="text-xs font-mono text-slate-400 mt-1">${g.architecture}${g.shards > 1 ? ' &bull; ' + g.shards + ' shards' : ''}</p>
+                <div class="text-[11px] font-mono text-slate-400 mt-2">${g.max_context ? 'Context: ' + g.max_context.toLocaleString() + ' tokens' : 'Context: unknown'}${g.num_layers ? ' &bull; ' + g.num_layers + ' Layers' : ''}</div>
+              </div>
+              <div class="pt-3 border-t text-[10px] font-mono text-slate-400" style="border-color: var(--border-color);">
+                List only &mdash; SPECTRA has no GGUF importer
               </div>
             </div>
           `).join('');

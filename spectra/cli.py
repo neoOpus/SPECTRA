@@ -4,7 +4,7 @@ import argparse
 import threading
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from spectra.hardware import HardwareInspector
 from spectra.compressor import SpectraCompressor
@@ -35,13 +35,18 @@ def launch_ui_server(
     model: Optional[str] = None,
     no_browser: bool = False,
     api_key: Optional[str] = None,
-    trust_remote_code: bool = False
+    trust_remote_code: bool = False,
+    model_roots: Optional[List[str]] = None
 ):
     import os
     import uvicorn
     import spectra.server as server_mod
     from spectra.server import app, discover_models, api_engine_load, LoadModelRequest
 
+    if model_roots:
+        extra = os.pathsep.join(str(Path(p).expanduser()) for p in model_roots)
+        existing = os.environ.get("SPECTRA_MODEL_ROOTS", "")
+        os.environ["SPECTRA_MODEL_ROOTS"] = os.pathsep.join(x for x in (existing, extra) if x)
     if api_key:
         os.environ["SPECTRA_API_KEY"] = api_key
         server_mod.API_KEY = api_key
@@ -70,7 +75,8 @@ def launch_ui_server(
     print("=" * 70)
     print(f"  Target Device : {profile.device_name} ({profile.total_vram_mb:.0f} MB VRAM)")
     print(f"  Web Dashboard : http://{host}:{chosen_port}")
-    print(f"  Local Models  : {comp_count} ready-to-run compressed, {raw_count} raw checkpoints")
+    gguf_count = len(models_data.get("gguf_models", []))
+    print(f"  Local Models  : {comp_count} ready-to-run compressed, {raw_count} raw checkpoints, {gguf_count} GGUF files (list only)")
     if os.environ.get("SPECTRA_API_KEY"):
         print("  Authentication: Active (API key required for /api/ endpoints)")
     print("=" * 70 + "\n")
@@ -111,6 +117,7 @@ def main():
     parser_ui.add_argument("--model", type=str, default=None, help="Auto-load model container or folder on launch")
     parser_ui.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
     parser_ui.add_argument("--api-key", type=str, default=None, help="Optional API key for endpoint authentication")
+    parser_ui.add_argument("--model-root", action="append", default=[], metavar="PATH", help="Extra folder to scan for models, e.g. your llama.cpp models (repeatable; persistent alternative: ~/.spectra/config.json)")
     parser_ui.add_argument("--trust-remote-code", action="store_true", help="Allow custom modeling code execution from model repos")
 
     # Command: status
@@ -148,6 +155,7 @@ def main():
             model=args.model,
             no_browser=args.no_browser,
             api_key=getattr(args, "api_key", None),
+            model_roots=getattr(args, "model_root", []) or None,
             trust_remote_code=getattr(args, "trust_remote_code", False)
         )
 
