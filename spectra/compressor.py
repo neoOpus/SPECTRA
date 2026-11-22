@@ -404,11 +404,21 @@ class SpectraCompressor:
         t0 = time.time()
         model_path = Path(model_id_or_path)
         if not model_path.exists():
-            # Windows rewrites "org/name" to "org\name", which the Hub rejects
-            # as an invalid repo id: resolve ids to a local snapshot first.
+            # A directory on disk always wins, so a checkpoint whose name happens
+            # to look like a repo id is never shadowed by a download. Anything
+            # path-shaped is a typo and must fail here instead of being fetched.
+            raw = str(model_id_or_path)
+            is_repo_id = (
+                "\\" not in raw
+                and not Path(raw).is_absolute()
+                and not raw.startswith((".", "~"))
+                and len(Path(raw).parts) <= 2
+                and Path(raw).suffix not in {".trdc", ".gguf", ".safetensors", ".bin"}
+            )
+            if not is_repo_id:
+                raise FileNotFoundError(f"Model path not found: {raw}")
             from huggingface_hub import snapshot_download
-            hub_id = str(model_id_or_path).replace("\\", "/")
-            model_path = Path(snapshot_download(hub_id))
+            model_path = Path(snapshot_download(raw))
         output_path = Path(output_file)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 

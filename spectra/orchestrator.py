@@ -21,7 +21,10 @@ class Spectra:
     ) -> Dict[str, Any]:
         model_path = Path(model_id_or_path)
         if output_container is None:
-            output_container = model_path.parent / f"{model_path.name}_spectra.trdc"
+            # A repo id has no directory on disk; writing beside it would create
+            # an "org" folder in the working directory.
+            parent = model_path.parent if model_path.exists() else Path(".")
+            output_container = parent / f"{model_path.name}_spectra.trdc"
 
         compressor = SpectraCompressor(
             group_size=group_size,
