@@ -176,25 +176,24 @@ def main():
         # seconds on CPU, and a silent terminal is indistinguishable from a hang.
         # The engine applies the chat template itself, so the prompt goes in raw.
         prompt_tokens = 0
-        generated = 0
-        final = {}
+        last = {}
         for chunk in engine.generate_stream(prompt=args.prompt, max_new_tokens=args.max_tokens):
             prompt_tokens = chunk.get("prompt_tokens", prompt_tokens)
-            generated = chunk.get("generated_count", generated)
             text = chunk.get("token")
             if text:
                 sys.stdout.write(text)
                 sys.stdout.flush()
-            if "final_decode_tok_per_sec" in chunk:
-                final = chunk
+            last = chunk
 
+        # A first-token EOS returns before the stream's telemetry chunk, so the
+        # last chunk received is the only reliable source for these numbers.
         print()
         print("=" * 80)
         print(
-            f"Prompt: {prompt_tokens} tokens | Generated: {generated} tokens | "
-            f"Decode Speed: {final.get('final_decode_tok_per_sec', 0.0):.2f} tok/s "
-            f"({final.get('step_latency_ms', 0.0):.2f} ms/tok) | "
-            f"Peak VRAM: {final.get('peak_vram_mb', 0.0):.1f} MB"
+            f"Prompt: {prompt_tokens} tokens | Generated: {last.get('generated_count', 0)} tokens | "
+            f"Decode Speed: {last.get('final_decode_tok_per_sec', 0.0):.2f} tok/s "
+            f"({last.get('step_latency_ms', 0.0):.2f} ms/tok) | "
+            f"Peak VRAM: {last.get('peak_vram_mb', 0.0):.1f} MB [{engine.plan.mode}]"
         )
 
         if args.batch_test:
