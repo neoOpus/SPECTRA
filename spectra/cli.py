@@ -22,6 +22,21 @@ def _configure_stdio():
         except (AttributeError, OSError, ValueError):
             pass
 
+def _console_text(text: str) -> str:
+    """Return text that the current stdout codec is guaranteed to accept.
+
+    Byte-level token decoding can leave lone surrogates behind, and a
+    redirected Windows console is cp1252, so a plain write still raises
+    UnicodeEncodeError even after _configure_stdio(). Such characters are
+    written as replacement characters instead of ending the run.
+    """
+    encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        return text.encode(encoding, "replace").decode(encoding, "replace")
+
 def find_available_port(default_port: int = 7860, max_tries: int = 20) -> int:
     for p in range(default_port, default_port + max_tries):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -189,7 +204,7 @@ def main():
             prompt_tokens = chunk.get("prompt_tokens", prompt_tokens)
             text = chunk.get("token")
             if text:
-                sys.stdout.write(text)
+                sys.stdout.write(_console_text(text))
                 sys.stdout.flush()
             last = chunk
 
