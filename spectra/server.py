@@ -8,6 +8,7 @@ import json
 import time
 import psutil
 import threading
+import queue
 import subprocess
 import ctypes
 import re
@@ -155,6 +156,73 @@ def is_valid_trdc(file_path: Path) -> bool:
 ACTIVE_ENGINE: Optional[SpectraUniversalEngine] = None
 ACTIVE_MODEL_PATH: Optional[str] = None
 ACTIVE_ENGINE_LOCK = threading.Lock()
+
+BATCH_SIZE = max(1, int(os.environ.get("SPECTRA_BATCH_SIZE", "4")))
+BATCH_WINDOW_MS = float(os.environ.get("SPECTRA_BATCH_WINDOW_MS", "30"))
+
+
+class BatchScheduler:
+    """
+    Groups chat requests that arrive together into one batched decode, so a single
+    weight pass per step serves every row. A lone request keeps the unchanged
+    single-stream path (session KV cache, CUDA graphs, context scaling).
+    """
+
+    def __init__(self):
+        self._pending = queue.Queue()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def submit(self, job: Dict[str, Any], cancel: threading.Event) -> "queue.Queue":
+        out = queue.Queue()
+        self._pending.put((job, out, cancel))
+        return out
+
+    def _collect(self):
+        try:
+            batch = [self._pending.get(timeout=0.5)]
+        except queue.Empty:
+            return []
+        deadline = time.perf_counter() + BATCH_WINDOW_MS / 1000.0
+        while len(batch) < BATCH_SIZE:
+            wait = deadline - time.perf_counter()
+            if wait <= 0:
+                break
+            try:
+                batch.append(self._pending.get(timeout=wait))
+            except queue.Empty:
+                break
+        return batch
+
+    def _loop(self):
+        while True:
+            batch = self._collect()
+            if not batch:
+                continue
+            queues = [out for _, out, _ in batch]
+            print(f"[SPECTRA Batch] decoding {len(batch)} request(s) together")
+            try:
+                engine = ACTIVE_ENGINE
+                if engine is None:
+                    raise RuntimeError("No model loaded. Please load a container first.")
+                with ACTIVE_ENGINE_LOCK:
+                    if len(batch) == 1:
+                        events = ((0, c) for c in engine.generate_stream(**batch[0][0]))
+                    else:
+                        jobs = [{**job, "should_stop": cancel.is_set} for job, _, cancel in batch]
+                        events = engine.generate_stream_batch(jobs)
+                    for row, chunk in events:
+                        queues[row].put(chunk)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                for out in queues:
+                    out.put({"error": f"Generation error: {e}", "done": True, "token": ""})
+            finally:
+                for out in queues:
+                    out.put(None)
+
+
+BATCH_SCHEDULER = BatchScheduler()
 
 class ChatSessionManager:
     """Manages chat sessions stored directly as JSON files on user's local hard drive."""
@@ -986,26 +1054,30 @@ def api_engine_generate(req: GenerateRequest):
     def stream_generator():
         last_chunk = None
         full_tokens = []
+        cancel = threading.Event()
+        chunks = BATCH_SCHEDULER.submit({
+            "prompt": prompt,
+            "max_new_tokens": req_max_tokens,
+            "temperature": req.temperature,
+            "top_p": req.top_p,
+            "repetition_penalty": req.repetition_penalty,
+            "frequency_penalty": req.frequency_penalty,
+            "no_repeat_ngram_size": req.no_repeat_ngram_size,
+            "session_id": req.session_id,
+            "context_window": req.context_window
+        }, cancel)
         try:
-            with ACTIVE_ENGINE_LOCK:
-                for chunk in ACTIVE_ENGINE.generate_stream(
-                    prompt,
-                    max_new_tokens=req_max_tokens,
-                    temperature=req.temperature,
-                    top_p=req.top_p,
-                    repetition_penalty=req.repetition_penalty,
-                    frequency_penalty=req.frequency_penalty,
-                    no_repeat_ngram_size=req.no_repeat_ngram_size,
-                    session_id=req.session_id,
-                    context_window=req.context_window
-                ):
-                    if chunk.get("done"):
-                        last_chunk = chunk
-                    if chunk.get("token"):
-                        full_tokens.append(chunk["token"])
-                    yield f"data: {json.dumps(chunk)}\n\n"
+            while True:
+                chunk = chunks.get()
+                if chunk is None:
+                    break
+                if chunk.get("done"):
+                    last_chunk = chunk
+                if chunk.get("token"):
+                    full_tokens.append(chunk["token"])
+                yield f"data: {json.dumps(chunk)}\n\n"
         except GeneratorExit:
-            pass
+            cancel.set()
         except Exception as e:
             err_str = str(e)
             if ACTIVE_ENGINE is None or "unloaded" in err_str.lower() or "'NoneType' object has no attribute" in err_str:

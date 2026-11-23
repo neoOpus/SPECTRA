@@ -1544,7 +1544,7 @@ class SpectraUniversalEngine:
         """
         self._stop_requested = True
 
-    def _prefill_forward(self, input_ids, past_key_values, cache_position=None, attention_mask=None):
+    def _prefill_forward(self, input_ids, past_key_values, cache_position=None, attention_mask=None, position_ids=None):
         """
         Memory-safe prefill forward pass:
         Prevents allocating huge [batch, seq_len, vocab_size] logit tensors (e.g. 3.65 GiB on 15K tokens)
@@ -1557,6 +1557,8 @@ class SpectraUniversalEngine:
         extra = {}
         if attention_mask is not None:
             extra["attention_mask"] = attention_mask
+        if position_ids is not None:
+            extra["position_ids"] = position_ids
 
         import inspect
         _orig = getattr(self.model, '_orig_mod', self.model)
@@ -2296,6 +2298,141 @@ class SpectraUniversalEngine:
             "session_tokens": session_cnt,
             "context_state": "PARKED_TO_HOST_RAM" if session_id else "TRANSIENT"
         }
+
+    def generate_stream_batch(self, jobs: List[Dict[str, Any]], top_k: int = 50):
+        """
+        Decodes several prompts in one pass over the weights per step.
+
+        Each job carries generate_stream's sampling knobs plus "prompt" and
+        "max_new_tokens", and may carry a "should_stop" callable so a client that
+        walks away stops paying for its row. Prompts are left padded, so every row
+        advances together and rows that finish early are masked out. Yields
+        (row, chunk) with generate_stream's event shape.
+        """
+        assert self.tokenizer is not None, "Tokenizer required for batch generation"
+        self.model.eval()
+        tok = self.tokenizer
+        tok.padding_side = 'left'
+        if tok.pad_token is None:
+            tok.pad_token = tok.eos_token
+
+        enc = tok([j["prompt"] for j in jobs], return_tensors='pt', padding=True).to(self.target_device)
+        input_ids = enc.input_ids
+        mask = enc.attention_mask.to(torch.int64)
+        batch, prompt_len = input_ids.shape
+        caps = [max(1, int(j.get("max_new_tokens") or 256)) for j in jobs]
+        steps = max(caps)
+        stop_ids = self.get_stop_token_ids()
+        cache = self.get_optimal_cache(prompt_len + steps, batch_size=batch)
+        positions = (mask.cumsum(-1) - 1).clamp(min=0)
+
+        with torch.no_grad():
+            if getattr(self, 'offloader', None) is not None:
+                self.offloader.reset()
+            _, past_kv, logits = self._prefill_forward(
+                input_ids, cache,
+                cache_position=torch.arange(0, prompt_len, device=self.target_device, dtype=torch.int64),
+                attention_mask=mask, position_ids=positions
+            )
+
+        rows = [{"ids": [], "streamed": [], "text": "", "finished": False} for _ in range(batch)]
+        t_decode = time.perf_counter()
+
+        def event(i, token_id):
+            row = rows[i]
+            row["streamed"].append(token_id)
+            full = tok.decode(row["streamed"], skip_special_tokens=False)
+            text = ""
+            if not full.endswith('\ufffd'):
+                text = full[len(row["text"]):]
+                row["text"] = full
+            elapsed = max(1e-3, time.perf_counter() - t_decode)
+            return {
+                "token": text,
+                "done": row["finished"],
+                "generated_count": len(row["ids"]),
+                "prompt_tokens": prompt_len,
+                "current_tok_per_sec": round((len(row["ids"]) - 1) / elapsed, 1),
+                "batch_size": batch,
+                "batch_index": i
+            }
+
+        def sample(i, row_logits):
+            job = jobs[i]
+            self.apply_sampling_penalties(
+                row_logits, rows[i]["ids"],
+                repetition_penalty=job.get("repetition_penalty", 1.0),
+                frequency_penalty=job.get("frequency_penalty", 0.0),
+                no_repeat_ngram_size=job.get("no_repeat_ngram_size", 0)
+            )
+            return self.sample_token(
+                row_logits,
+                temperature=job.get("temperature", 0.0),
+                top_p=job.get("top_p", 0.95),
+                top_k=top_k
+            ).item()
+
+        cur_input = torch.zeros((batch, 1), dtype=torch.int64, device=self.target_device)
+        for i in range(batch):
+            token = sample(i, logits[i:i + 1])
+            rows[i]["ids"].append(token)
+            cur_input[i, 0] = token
+            rows[i]["finished"] = token in stop_ids or caps[i] <= 1
+            yield i, event(i, token)
+
+        next_pos = positions[:, -1:] + 1
+        step = 1
+        while step < steps and not all(row["finished"] for row in rows):
+            if getattr(self, '_stop_requested', False):
+                break
+            if getattr(self, 'offloader', None) is not None:
+                self.offloader.reset()
+            for i, row in enumerate(rows):
+                job = jobs[i]
+                if not row["finished"] and job.get("should_stop") and job["should_stop"]():
+                    row["finished"] = True
+                if row["finished"]:
+                    cur_input[i, 0] = tok.pad_token_id or 0
+            mask = torch.cat([
+                mask,
+                torch.tensor([[0 if row["finished"] else 1] for row in rows],
+                             dtype=mask.dtype, device=self.target_device)
+            ], dim=1)
+            with torch.no_grad():
+                out = model_forward_step(
+                    self.model, cur_input, cache=past_kv,
+                    cache_pos=next_pos[:, 0], attention_mask=mask, position_ids=next_pos
+                )
+            past_kv = getattr(out, 'past_key_values', getattr(out, 'cache_params', past_kv))
+            step_logits = out.logits[:, -1, :]
+            for i, row in enumerate(rows):
+                if row["finished"]:
+                    continue
+                token = sample(i, step_logits[i:i + 1])
+                row["ids"].append(token)
+                cur_input[i, 0] = token
+                row["finished"] = token in stop_ids or len(row["ids"]) >= caps[i]
+                yield i, event(i, token)
+            next_pos = next_pos + 1
+            step += 1
+
+        for i, row in enumerate(rows):
+            elapsed = max(1e-3, time.perf_counter() - t_decode)
+            decoded = max(1, len(row["ids"]) - 1)
+            final_full = tok.decode(row["streamed"], skip_special_tokens=False)
+            remainder = final_full[len(row["text"]):] if len(final_full) > len(row["text"]) else ""
+            yield i, {
+                "token": remainder,
+                "done": True,
+                "stopped": getattr(self, '_stop_requested', False),
+                "generated_count": len(row["ids"]),
+                "final_decode_tok_per_sec": round(decoded / elapsed, 2),
+                "step_latency_ms": round(elapsed / decoded * 1000, 2),
+                "full_text": tok.decode(row["ids"], skip_special_tokens=True),
+                "batch_size": batch,
+                "batch_index": i,
+                "peak_vram_mb": torch.cuda.max_memory_allocated(self.target_device) / (1024**2) if self.target_device.type == 'cuda' else 0.0
+            }
 
     def generate_batch(
         self,
