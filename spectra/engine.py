@@ -918,6 +918,20 @@ class SpectraUniversalEngine:
         )
         print(plan.plan_card())
 
+        # 4b. Refuse a CPU load whose fp32 weights cannot fit, rather than failing mid-decode.
+        # The Triton kernels work from packed weights in place and need no such check.
+        if plan.target_device == 'cpu':
+            from spectra.kernels_torch import cache_budget_note, require_dense_capacity
+            dense_need = 0
+            for meta in tensors.values():
+                if meta['type'] in ('q4_g32_hdsq', 'q4_g32'):
+                    rows, cols = meta['shape'][:2]
+                    dense_need += rows * cols * 4
+                else:
+                    dense_need += meta.get('total_len', 0)
+            print(f"[SPECTRA] Dense weight cache budget: {cache_budget_note()}")
+            require_dense_capacity(dense_need, trdc_path.name)
+
         # 5. Build Model Skeleton
         with torch.device('meta'):
             model = None
@@ -1169,6 +1183,23 @@ class SpectraUniversalEngine:
                 elif hasattr(out_head, 'weight') and getattr(out_head.weight, 'is_meta', False):
                     if hasattr(inp_embed, 'weight') and not inp_embed.weight.is_meta:
                         out_head.weight = inp_embed.weight
+
+        # 7b. Tell the CPU dense cache how much fp32 weight a pass reads. Without it
+        # the cache only knows its budget, and streams any single matrix larger than a
+        # quarter of it -- the vocabulary head -- even when every weight fits.
+        if plan.target_device == 'cpu':
+            from spectra.kernels_torch import set_dense_working_set
+            seen_weights = set()
+            working_set = 0
+            for module in model.modules():
+                if isinstance(module, SpectraFusedLinear) and module.packed_weight is not None:
+                    key = id(module.packed_weight)
+                    if key in seen_weights:  # a tied head shares the embedding's buffer
+                        continue
+                    seen_weights.add(key)
+                    working_set += module.out_features * module.in_features * 4
+            set_dense_working_set(working_set)
+            print(f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB")
 
         # 8. Universal RoPE Initialization across architectures
         for name, mod in model.named_modules():

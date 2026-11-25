@@ -11,6 +11,7 @@ projection, which is read every token and so keeps itself at the front of the
 queue -- and a weight too large to hold is dequantized a row block at a time.
 """
 
+import os
 from collections import OrderedDict
 from typing import Optional
 
@@ -22,10 +23,14 @@ GROUP_SIZE = 32
 # cache is an LRU over a byte budget rather than an all-or-nothing buffer: layer
 # weights are re-read every token, so the working set that fits is kept and only
 # the least recently used entries are dropped to make room.
-_CACHE_LIMIT_BYTES = 8 * 1024 ** 3
-# One weight may not claim more than a quarter of that budget: caching a matrix
-# that large would evict everything else on every pass, so it is streamed instead.
-_MAX_ENTRY_BYTES = _CACHE_LIMIT_BYTES // 4
+#
+# The budget follows the machine instead of a fixed 8 GiB, which was both too
+# large for a host that could not spare it and too small for a bigger model: it
+# is the RAM free when the first weight is dequantized, less a reserve for the
+# activations, KV cache and staging copy that a weight expansion allocates.
+# SPECTRA_DENSE_CACHE_MB overrides it, and a value of 0 caches nothing.
+_WORKING_RESERVE_BYTES = 1024 ** 3
+_CACHE_LIMIT: Optional[int] = None
 # Row blocks are dequantized within about this many bytes, so the fp32 staging
 # buffer stays small and cache-resident no matter how big the matrix is.
 _BLOCK_BYTES = 16 * 1024 ** 2
@@ -33,6 +38,79 @@ _BLOCK_BYTES = 16 * 1024 ** 2
 # packed tensor keeps its id from being recycled by a later allocation.
 _CACHE: "OrderedDict[int, tuple]" = OrderedDict()
 _CACHE_BYTES = 0
+# fp32 bytes the model will ask for across one pass, deduplicated by weight buffer.
+# engine.load fills it in; None means unknown, and then the quarter-of-budget cap
+# below still applies to every individual weight.
+_WORKING_SET_BYTES: Optional[int] = None
+
+
+def set_dense_working_set(total_bytes: Optional[int]) -> None:
+    """Record the fp32 footprint the model reads, or None when it is not known."""
+    global _WORKING_SET_BYTES
+    _WORKING_SET_BYTES = None if total_bytes is None else max(0, int(total_bytes))
+
+
+def _set_fits(limit: int) -> bool:
+    """True when the whole working set fits, so caching one more weight evicts nothing."""
+    return _WORKING_SET_BYTES is not None and _WORKING_SET_BYTES <= limit
+
+
+def _free_ram_bytes() -> int:
+    import psutil
+    return psutil.virtual_memory().available
+
+
+def _cache_override() -> Optional[int]:
+    raw = os.environ.get("SPECTRA_DENSE_CACHE_MB", "").strip()
+    if not raw:
+        return None
+    try:
+        return max(0, int(float(raw) * 1024 ** 2))
+    except ValueError:
+        raise ValueError(f"SPECTRA_DENSE_CACHE_MB must be a number of megabytes, got {raw!r}")
+
+
+def cache_limit_bytes() -> int:
+    """Byte budget for dense fp32 copies, resolved once from the RAM free at first use."""
+    global _CACHE_LIMIT
+    if _CACHE_LIMIT is None:
+        override = _cache_override()
+        _CACHE_LIMIT = override if override is not None else max(0, _free_ram_bytes() - _WORKING_RESERVE_BYTES)
+    return _CACHE_LIMIT
+
+
+def cache_budget_note() -> str:
+    """Where the budget came from, for the load log."""
+    limit = cache_limit_bytes()
+    if _cache_override() is not None:
+        return f"{limit / 1024 ** 3:.1f} GiB (SPECTRA_DENSE_CACHE_MB)"
+    return f"{limit / 1024 ** 3:.1f} GiB (free RAM less a {_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB reserve)"
+
+
+def require_dense_capacity(dense_bytes: int, model_name: str) -> None:
+    """Refuse a model whose fp32 copies cannot fit, before anything is allocated.
+
+    Otherwise the cache fills, drops a layer it needs again on the very next token,
+    and the process can die mid-decode. An explicit SPECTRA_DENSE_CACHE_MB counts as
+    consent to spend that much RAM and stream the rest, so it skips this check.
+    """
+    if _cache_override() is not None:
+        return
+    free = _free_ram_bytes()
+    if dense_bytes + _WORKING_RESERVE_BYTES <= free:
+        return
+    import psutil
+    total = psutil.virtual_memory().total
+    raise MemoryError(
+        f"Refusing to load '{model_name}': the CPU kernels expand its 4-bit weights to "
+        f"{dense_bytes / 1024 ** 3:.1f} GiB of fp32, which does not fit in the "
+        f"{free / 1024 ** 3:.1f} GiB of RAM free ({total / 1024 ** 3:.1f} GiB installed, "
+        f"{_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB of it kept for activations, the KV cache "
+        f"and the weight-expansion staging copy). Free "
+        f"{(dense_bytes + _WORKING_RESERVE_BYTES - free) / 1024 ** 3:.1f} GiB or load a smaller "
+        f"model. To try anyway, set SPECTRA_DENSE_CACHE_MB to the megabytes you are willing to "
+        f"spend; weights that do not fit are dequantized on every use."
+    )
 
 
 def _block_rows(cols: int) -> int:
@@ -77,7 +155,14 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     global _CACHE_BYTES
 
     rows, groups = scales.shape
-    if rows * groups * GROUP_SIZE * 4 > _MAX_ENTRY_BYTES:
+    limit = cache_limit_bytes()
+    dense_bytes = rows * groups * GROUP_SIZE * 4
+    # One weight may not claim more than a quarter of that budget: caching a matrix
+    # that large would evict everything else on every pass, so it is streamed instead.
+    # That only holds while the whole working set does not fit; when it does, nothing
+    # is evicted and the cap would stream a matrix such as the vocabulary head for
+    # no reason -- its read is most of a step.
+    if dense_bytes > limit // 4 and not _set_fits(limit):
         return None
 
     # The version counters catch in-place overwrites, which the engine's
@@ -93,8 +178,8 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         _drop(key)
 
     dense = _build_dense(packed_w, scales, zeros)
-    nbytes = dense.numel() * 4
-    while _CACHE and _CACHE_BYTES + nbytes > _CACHE_LIMIT_BYTES:
+    nbytes = dense_bytes
+    while _CACHE and _CACHE_BYTES + nbytes > limit:
         _drop(next(iter(_CACHE)))
     _CACHE[key] = (packed_w, versions, dense)
     _CACHE_BYTES += nbytes
