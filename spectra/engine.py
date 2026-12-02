@@ -920,6 +920,9 @@ class SpectraUniversalEngine:
 
         # 4b. Refuse a CPU load whose fp32 weights cannot fit, rather than failing mid-decode.
         # The Triton kernels work from packed weights in place and need no such check.
+        # This is an estimate from the container index, before tying is applied at step 7,
+        # so a container that also stores lm_head counts a tied head twice: it errs high,
+        # the safe direction for a check that must run before anything is allocated.
         if plan.target_device == 'cpu':
             from spectra.kernels_torch import cache_budget_note, require_dense_capacity
             dense_need = 0

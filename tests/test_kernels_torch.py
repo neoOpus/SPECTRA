@@ -54,7 +54,7 @@ class CacheCase(unittest.TestCase):
         kt._CACHE.clear()
         kt._CACHE_BYTES = 0
         kt._CACHE_LIMIT = None
-        kt.set_dense_working_set(None)
+        kt._WORKING_SET_BYTES = None
 
     def use_cache_mb(self, mb):
         """Budget the cache at `mb` megabytes, as the env override does."""
@@ -119,17 +119,18 @@ class TestDenseCache(CacheCase):
         )
         torch.testing.assert_close(streamed_gemv, expected_gemv, rtol=1e-5, atol=1e-5)
 
-    def test_a_weight_larger_than_a_quarter_of_the_budget_is_streamed_when_the_set_is_unknown(self):
-        # 1 MiB budget: one entry may claim at most 256 KiB of fp32.
-        self.use_cache_mb(1)
-        fits = _quantize(256, 256)  # exactly 256 KiB dense
-        self.assertIsNotNone(kt._dense_weight(*fits), "an entry at the cap must still be cached")
-
-        self._clear()
-        too_big = _quantize(257, 256)  # one row over the cap
-        self.assertIsNone(kt._dense_weight(*too_big), "an entry over the cap must be streamed")
-        self.assertEqual(len(kt._CACHE), 0)
-        self.assert_cached_bytes(0)
+    def test_a_weight_over_the_quarter_cap_is_streamed_while_the_set_does_not_fit(self):
+        # 1 MiB budget: one entry may claim at most 256 KiB of fp32. Neither an unknown
+        # working set nor one above the budget may admit a 257-row head: it would evict a
+        # layer that is needed again on the very next token.
+        for label, working_set in (("unknown", None), ("counted as zero", 0),
+                                   ("above the budget", 2 * 1024 ** 2)):
+            with self.subTest(working_set=label):
+                self.use_cache_mb(1)
+                if working_set is not None:
+                    kt.set_dense_working_set(working_set)
+                self.assertIsNone(kt._dense_weight(*_quantize(257, 256)))
+                self.assert_cached_bytes(0)
 
     def test_a_weight_over_the_quarter_cap_is_cached_when_the_whole_set_fits(self):
         # Scaled-down version of the reported run: a 519 MiB vocabulary head against a
@@ -143,14 +144,6 @@ class TestDenseCache(CacheCase):
         self.assertIsNotNone(kt._dense_weight(*head), "a fitting whole set must cache the head")
         self.assertIsNotNone(kt._dense_weight(*layer))
         self.assert_cached_bytes((300 + 100) * 256 * 4)
-
-    def test_a_weight_over_the_cap_is_streamed_when_the_set_does_not_fit(self):
-        # Even when the head is asked for first, a working set above the budget keeps the
-        # cap: admitting it here would evict a layer it needs again on the next token.
-        self.use_cache_mb(1)
-        kt.set_dense_working_set(2 * 1024 ** 2)
-        self.assertIsNone(kt._dense_weight(*_quantize(257, 256)))
-        self.assert_cached_bytes(0)
 
     def test_a_set_that_exactly_fills_the_budget_still_caches_the_head(self):
         self.use_cache_mb(1)

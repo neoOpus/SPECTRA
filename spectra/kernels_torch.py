@@ -15,6 +15,7 @@ import os
 from collections import OrderedDict
 from typing import Optional
 
+import psutil
 import torch
 import torch.nn.functional as F
 
@@ -44,19 +45,19 @@ _CACHE_BYTES = 0
 _WORKING_SET_BYTES: Optional[int] = None
 
 
-def set_dense_working_set(total_bytes: Optional[int]) -> None:
-    """Record the fp32 footprint the model reads, or None when it is not known."""
+def set_dense_working_set(total_bytes: int) -> None:
+    """Record the fp32 bytes one pass reads, so a weight that fits is not streamed.
+
+    The loader is the only writer: after fusion it can see that a tied head and
+    the embedding share one buffer, which no single weight reveals. It lives here
+    rather than travelling through the kernel signatures, which mirror the Triton
+    ones, and the policy it feeds is this module's cache anyway.
+    """
     global _WORKING_SET_BYTES
-    _WORKING_SET_BYTES = None if total_bytes is None else max(0, int(total_bytes))
-
-
-def _set_fits(limit: int) -> bool:
-    """True when the whole working set fits, so caching one more weight evicts nothing."""
-    return _WORKING_SET_BYTES is not None and _WORKING_SET_BYTES <= limit
+    _WORKING_SET_BYTES = max(0, int(total_bytes))
 
 
 def _free_ram_bytes() -> int:
-    import psutil
     return psutil.virtual_memory().available
 
 
@@ -99,7 +100,6 @@ def require_dense_capacity(dense_bytes: int, model_name: str) -> None:
     free = _free_ram_bytes()
     if dense_bytes + _WORKING_RESERVE_BYTES <= free:
         return
-    import psutil
     total = psutil.virtual_memory().total
     raise MemoryError(
         f"Refusing to load '{model_name}': the CPU kernels expand its 4-bit weights to "
@@ -162,7 +162,10 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     # That only holds while the whole working set does not fit; when it does, nothing
     # is evicted and the cap would stream a matrix such as the vocabulary head for
     # no reason -- its read is most of a step.
-    if dense_bytes > limit // 4 and not _set_fits(limit):
+    # A working set of 0 means the loader counted no weights, which is a failed
+    # measurement rather than a model that reads nothing: keep the cap for that.
+    fits = _WORKING_SET_BYTES is not None and 0 < _WORKING_SET_BYTES <= limit
+    if dense_bytes > limit // 4 and not fits:
         return None
 
     # The version counters catch in-place overwrites, which the engine's
