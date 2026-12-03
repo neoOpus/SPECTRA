@@ -2402,6 +2402,10 @@ class SpectraUniversalEngine:
         stop_ids = self.get_stop_token_ids()
         cache = self.get_optimal_cache(prompt_len + steps, batch_size=batch)
         positions = (mask.cumsum(-1) - 1).clamp(min=0)
+        # Each row's own length: prompt_len is the padded width, and reporting that to
+        # a client whose prompt is a tenth of the batch would be a wrong number, not a
+        # rounding. Captured before mask grows a column per step.
+        prompt_lens = [int(count) for count in mask.sum(-1)]
 
         with torch.no_grad():
             if getattr(self, 'offloader', None) is not None:
@@ -2428,7 +2432,7 @@ class SpectraUniversalEngine:
                 "token": text,
                 "done": row["finished"],
                 "generated_count": len(row["ids"]),
-                "prompt_tokens": prompt_len,
+                "prompt_tokens": prompt_lens[i],
                 "current_tok_per_sec": round((len(row["ids"]) - 1) / elapsed, 1),
                 "batch_size": batch,
                 "batch_index": i
