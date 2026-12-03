@@ -375,8 +375,8 @@ def report_ops(prof, steps, window_s, baseline_ms, window_stats=None, python_buc
     # table apportions a step it inflated; it does not measure model cost.
     print(f"\n[ops] unprofiled {baseline_ms:.1f} ms/token over {steps} steps "
           f"-- the number to quote")
-    print(f"[ops] profiled   {profiled_ms:.1f} ms/step, {events / steps:.0f} recorded "
-          f"events/step -- {inflation:.1f}x the unprofiled wall (profiler overhead)")
+    print(f"[ops] profiled   {profiled_ms:.1f} ms/step, {events / steps:.0f} recorded"
+          f" events/step -- {inflation:.1f}x the unprofiled wall; shares are of that step")
     print(f"  {'group':<32} {'prof ms/step':>13} {'share':>8}")
     kernels = 0.0
     for name in OP_GROUPS:
@@ -388,42 +388,29 @@ def report_ops(prof, steps, window_s, baseline_ms, window_stats=None, python_buc
 
     per = unscoped / steps * 1000
     print(f"  {'outside module scopes (aten)':<32} {per:>13.2f} {per / profiled_ms * 100:>7.1f}%")
-    print(f"  {'groups subtotal':<32} {kernels:>13.2f} {kernels / profiled_ms * 100:>7.1f}%")
-    # The rows above are self times of recorded events, but the window is wall clock and
-    # a CPU profiler records nothing for the interpreter. That residual -- the Python
-    # between steps plus the profiler's own bookkeeping -- gets its own row so the table
-    # accounts for the whole step. It is a remainder, not a measurement: a reader must not
-    # take it for model work, and the share is derived so a bad split cannot hide.
+    # The rows above are self times of recorded events; a CPU profiler records nothing for
+    # the interpreter, so what is left of the wall clock gets its own row. That remainder
+    # is not a measurement, and it is not model work.
     gap = max(0.0, profiled_ms - kernels - per)
-    covered = (kernels + per + gap) / profiled_ms * 100 if profiled_ms else 0.0
     print(f"  {'unaccounted (nothing recorded)':<32} {gap:>13.2f} {gap / profiled_ms * 100:>7.1f}%")
-    print(f"  {'total (profiled wall)':<32} {profiled_ms:>13.2f} {covered:>7.1f}%")
-    print(f"  shares are of a step the profiler made {inflation:.1f}x longer; 'outside module"
-          " scopes' is aten, 'unaccounted' is the wall clock no event covered")
 
-    if window_stats is not None or python_buckets:
-        # The rows above are self times of events; the interpreter between them is not
-        # an event at all. Each candidate is measured on its own rather than split out
-        # of the remainder, so they overlap (bookkeeping lands inside recorded spans
-        # too) and are not meant to sum to the unaccounted row.
-        overhead = profiled_ms - baseline_ms
-        print(f"\n[ops] what the {gap:.1f} ms/step residual is made of -- each row measured"
-              f" on its own, so they overlap and do not add up")
-        print(f"  {'source':<30} {'ms/step':>9} {'of step':>8}  measured by")
-        print(f"  {'profiler bookkeeping':<30} {overhead:>9.2f}"
-              f" {overhead / profiled_ms * 100:>7.1f}%  same steps, no profiler; drift included")
-        if window_stats:
-            tokenizer_ms = window_stats.get("detokenize", (0.0,))[0] / steps * 1000
-            forward_ms = window_stats.get("forward", (0.0,))[0] / steps * 1000
-            print(f"  {'tokenizer.decode':<30} {tokenizer_ms:>9.2f}"
-                  f" {tokenizer_ms / profiled_ms * 100:>7.1f}%  perf_counter, this window")
-            print(f"  {'forward() wall, all layers':<30} {forward_ms:>9.2f}"
-                  f" {forward_ms / profiled_ms * 100:>7.1f}%  perf_counter, this window")
-        for name, ms in sorted((python_buckets or {}).items(), key=lambda kv: -kv[1]):
-            print(f"  {name:<30} {ms:>9.2f}"
-                  f" {ms / profiled_ms * 100:>7.1f}%  cProfile tottime, no profiler")
-        print(f"  the quotient that is left after subtracting every candidate here is not"
-              f" model work either: it is the interpreter and the profiler itself")
+    # candidates for the remainder, each measured on its own: subtracting them would count
+    # the bookkeeping inside recorded spans twice.
+    overhead = profiled_ms - baseline_ms
+    print(f"\n[ops] where the unaccounted {gap:.1f} ms/step can come from"
+          " -- rows overlap, they do not add up")
+    print(f"  {'source':<30} {'ms/step':>9} {'of step':>8}  measured by")
+    print(f"  {'profiler bookkeeping':<30} {overhead:>9.2f}"
+          f" {overhead / profiled_ms * 100:>7.1f}%  same steps, no profiler; drift included")
+    if window_stats:
+        tokenizer_ms = window_stats.get("detokenize", (0.0,))[0] / steps * 1000
+        print(f"  {'tokenizer.decode':<30} {tokenizer_ms:>9.2f}"
+              f" {tokenizer_ms / profiled_ms * 100:>7.1f}%  perf_counter, this window")
+    for name, ms in sorted((python_buckets or {}).items(), key=lambda kv: -kv[1]):
+        print(f"  {name:<30} {ms:>9.2f}"
+              f" {ms / profiled_ms * 100:>7.1f}%  cProfile tottime, no profiler")
+    print("  what is left after these is the interpreter and the profiler itself,"
+          " not model work")
 
     print("\n[ops] top ops by self time, inside their group"
           " -- already counted in the rows above, not extra")
