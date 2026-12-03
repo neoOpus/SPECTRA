@@ -1,3 +1,4 @@
+import io
 import sys
 import socket
 import argparse
@@ -11,16 +12,35 @@ from spectra.compressor import SpectraCompressor
 from spectra.orchestrator import Spectra
 
 def _configure_stdio():
-    """Keep model output printable when stdout is redirected on Windows.
+    """Keep model output printable on Windows, console or redirect.
 
-    A piped stdout inherits the locale codec (cp1252), which cannot encode
-    most model output; a finished generation must not die on the print.
+    A piped stdout inherits the locale codec (cp1252), and a console stream reports
+    the console code page; neither can encode most model output, so a finished
+    generation must not die on the print. A console stream also refuses reconfigure,
+    so when that fails its buffer is wrapped in UTF-8 instead: those bytes go to
+    WriteConsoleW, which renders what the code page allows and substitutes the rest
+    rather than raising.
     """
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
+            continue
         except (AttributeError, OSError, ValueError):
             pass
+        if getattr(stream, "buffer", None) is None or not hasattr(stream, "detach"):
+            continue
+        try:
+            # detach first: the replaced wrapper would otherwise close the buffer it now
+            # shares with the new one as soon as it is collected.
+            buffer = stream.detach()
+            wrapped = io.TextIOWrapper(buffer, encoding="utf-8", errors="replace",
+                                       line_buffering=True, write_through=True)
+        except (AttributeError, OSError, ValueError):
+            continue
+        if stream is sys.stdout:
+            sys.stdout = wrapped
+        elif stream is sys.stderr:
+            sys.stderr = wrapped
 
 def _console_text(text: str) -> str:
     """Return text that the current stdout codec is guaranteed to accept.
@@ -36,6 +56,11 @@ def _console_text(text: str) -> str:
         return text
     except UnicodeEncodeError:
         return text.encode(encoding, "replace").decode(encoding, "replace")
+
+def _emit(text: str = "", end: str = "\n"):
+    """Write user- or model-facing text to stdout without ever raising on it."""
+    sys.stdout.write(_console_text(text) + end)
+    sys.stdout.flush()
 
 def find_available_port(default_port: int = 7860, max_tries: int = 20) -> int:
     for p in range(default_port, default_port + max_tries):
@@ -190,10 +215,10 @@ def main():
     elif args.command == "run":
         engine = Spectra.serve(args.model, trust_remote_code=getattr(args, "trust_remote_code", False))
 
-        print(f"\n[Prompt]: {args.prompt}")
-        print("\n" + "=" * 80)
-        print("SPECTRA GENERATED RESPONSE:")
-        print("=" * 80)
+        _emit(f"\n[Prompt]: {args.prompt}")
+        _emit("\n" + "=" * 80)
+        _emit("SPECTRA GENERATED RESPONSE:")
+        _emit("=" * 80)
 
         # Stream as tokens are produced: prefill and the first decode step take
         # seconds on CPU, and a silent terminal is indistinguishable from a hang.
@@ -204,15 +229,13 @@ def main():
             prompt_tokens = chunk.get("prompt_tokens", prompt_tokens)
             text = chunk.get("token")
             if text:
-                sys.stdout.write(_console_text(text))
-                sys.stdout.flush()
+                _emit(text, end="")
             last = chunk
 
         # A first-token EOS returns before the stream's telemetry chunk, so the
         # last chunk received is the only reliable source for these numbers.
-        print()
-        print("=" * 80)
-        print(
+        _emit("\n" + "=" * 80)
+        _emit(
             f"Prompt: {prompt_tokens} tokens | Generated: {last.get('generated_count', 0)} tokens | "
             f"Decode Speed: {last.get('final_decode_tok_per_sec', 0.0):.2f} tok/s "
             f"({last.get('step_latency_ms', 0.0):.2f} ms/tok) | "
