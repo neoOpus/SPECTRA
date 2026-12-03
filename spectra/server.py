@@ -228,6 +228,56 @@ class BatchScheduler:
 
 BATCH_SCHEDULER = BatchScheduler()
 
+
+def _session_resumable(engine: Optional[SpectraUniversalEngine], session_id: str) -> bool:
+    """Whether this turn can continue from a parked KV cache instead of re-prefilling.
+
+    Only a session that still holds KV for the conversation qualifies. The caller also
+    requires preserve_context: with it off the prompt carries no history, so the cache
+    would not be a prefix of what is sent.
+    """
+    if engine is None or not session_id:
+        return False
+    try:
+        return engine.has_session(session_id) and engine.get_session_token_count(session_id) > 0
+    except Exception:
+        return False
+
+
+def _stream_single(job: Dict[str, Any], cancel: threading.Event) -> "queue.Queue":
+    """Run one request through generate_stream, filling the queue the batcher fills.
+
+    generate_stream parks its KV cache back into the session when it finishes, so it has
+    to reach its end. A turn abandoned halfway never writes that cache, leaving the
+    session holding a prefix the next prompt no longer shares -- generate_stream would
+    skip tokens it does not have -- so the cache is dropped instead.
+    """
+    out = queue.Queue()
+
+    def run():
+        engine = ACTIVE_ENGINE
+        finished = False
+        try:
+            with ACTIVE_ENGINE_LOCK:
+                for chunk in engine.generate_stream(**job):
+                    if cancel.is_set():
+                        break
+                    out.put(chunk)
+                else:
+                    finished = True
+                if not finished and job.get("session_id"):
+                    engine.clear_session(job["session_id"])
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            out.put({"error": f"Generation error: {e}", "done": True, "token": ""})
+        finally:
+            out.put(None)
+
+    threading.Thread(target=run, daemon=True).start()
+    return out
+
+
 class ChatSessionManager:
     """Manages chat sessions stored directly as JSON files on user's local hard drive."""
     @staticmethod
@@ -1059,7 +1109,7 @@ def api_engine_generate(req: GenerateRequest):
         last_chunk = None
         full_tokens = []
         cancel = threading.Event()
-        chunks = BATCH_SCHEDULER.submit({
+        job = {
             "prompt": prompt,
             "max_new_tokens": req_max_tokens,
             "temperature": req.temperature,
@@ -1069,7 +1119,20 @@ def api_engine_generate(req: GenerateRequest):
             "no_repeat_ngram_size": req.no_repeat_ngram_size,
             "session_id": req.session_id,
             "context_window": req.context_window
-        }, cancel)
+        }
+        # A turn that can resume a session's KV cache skips the batcher: the batched
+        # path re-prefills whole prompts (its docstring says so), which costs a chat
+        # turn its entire history again -- ~15.8 s a turn on the 0.5B container --
+        # while generate_stream uploads the parked cache and prefills only the new
+        # suffix. First turns and session-less requests still batch, which is the case
+        # batching exists for.
+        if req.preserve_context and _session_resumable(ACTIVE_ENGINE, req.session_id):
+            print(f"[SPECTRA] session '{req.session_id}' resumes from "
+                  f"{ACTIVE_ENGINE.get_session_token_count(req.session_id)} parked tokens"
+                  f" -- single stream, not the batcher")
+            chunks = _stream_single(job, cancel)
+        else:
+            chunks = BATCH_SCHEDULER.submit(job, cancel)
         try:
             while True:
                 chunk = chunks.get()
