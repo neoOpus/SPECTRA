@@ -941,20 +941,20 @@ class SpectraUniversalEngine:
         )
         print(plan.plan_card())
 
-        # 4b. Refuse a CPU load whose fp32 weights cannot fit, rather than failing mid-decode.
+        # 4b. Refuse a CPU load whose dense weights cannot fit, rather than failing mid-decode.
         # The Triton kernels work from packed weights in place and need no such check.
         # This is an estimate from the container index, before tying is applied at step 7,
         # so a container that also stores lm_head counts a tied head twice: it errs high,
         # the safe direction for a check that must run before anything is allocated.
         if plan.target_device == 'cpu':
-            from spectra.kernels_torch import (cache_budget_note, require_dense_capacity,
-                                               set_packed_footprint)
+            from spectra.kernels_torch import (cache_budget_note, dense_element_bytes,
+                                               require_dense_capacity, set_packed_footprint)
             dense_need = 0
             packed_need = 0
             for meta in tensors.values():
                 if meta['type'] in ('q4_g32_hdsq', 'q4_g32'):
                     rows, cols = meta['shape'][:2]
-                    dense_need += rows * cols * 4
+                    dense_need += rows * cols * dense_element_bytes()
                     packed_need += sum(meta.get(key, 0) for key in
                                        ('packed_len', 'scale_len',
                                         'outlier_idx_len', 'outlier_w_len'))
@@ -1222,23 +1222,21 @@ class SpectraUniversalEngine:
                     if hasattr(inp_embed, 'weight') and not inp_embed.weight.is_meta:
                         out_head.weight = inp_embed.weight
 
-        # 7b. Tell the CPU dense cache how much fp32 weight a pass reads. Without it
+        # 7b. Tell the CPU dense cache how many bytes of dense weight a pass reads. Without it
         # the cache only knows its budget, and streams any single matrix larger than a
         # quarter of it -- the vocabulary head -- even when every weight fits. The head is
-        # named separately so a budget that cannot hold the layers keeps it and nothing
-        # else: below the layer footprint a sequential pass reuses no layer weight.
+        # named separately so a budget below the working set keeps it and nothing else: a
+        # sequential pass reuses no layer weight there.
         if plan.target_device == 'cpu':
-            from spectra.kernels_torch import set_dense_working_set
-            head_module = None
-            for attr in ('lm_head', 'output_projection', 'output_layer'):
-                candidate = getattr(model, attr, None)
-                if isinstance(candidate, SpectraFusedLinear) and candidate.packed_weight is not None:
-                    head_module = candidate
-                    break
-            if head_module is None and hasattr(model, 'get_output_embeddings'):
-                candidate = model.get_output_embeddings()
-                if isinstance(candidate, SpectraFusedLinear) and candidate.packed_weight is not None:
-                    head_module = candidate
+            from spectra.kernels_torch import dense_element_bytes, set_dense_working_set
+            dense_elem = dense_element_bytes()
+            # The lookup the rest of the engine uses, so a head named on the backbone (or
+            # 'head' itself, as ChatGLM's output_layer is) is not missed. Only a quantized
+            # head has a packed buffer the cache can recognise it by.
+            _, head_module = get_model_backbone_and_head(model)
+            if not (isinstance(head_module, SpectraFusedLinear)
+                    and head_module.packed_weight is not None):
+                head_module = None
             seen_weights = set()
             working_set = 0
             for module in model.modules():
@@ -1247,8 +1245,8 @@ class SpectraUniversalEngine:
                     if key in seen_weights:  # a tied head shares the embedding's buffer
                         continue
                     seen_weights.add(key)
-                    working_set += module.out_features * module.in_features * 4
-            head_bytes = 0 if head_module is None else head_module.out_features * head_module.in_features * 4
+                    working_set += module.out_features * module.in_features * dense_elem
+            head_bytes = 0 if head_module is None else head_module.out_features * head_module.in_features * dense_elem
             set_dense_working_set(
                 working_set,
                 head_packed=None if head_module is None else head_module.packed_weight,
