@@ -2385,6 +2385,13 @@ class SpectraUniversalEngine:
         walks away stops paying for its row. Prompts are left padded, so every row
         advances together and rows that finish early are masked out. Yields
         (row, chunk) with generate_stream's event shape.
+
+        Each row's "context_window" bounds that row exactly as generate_stream
+        bounds a single request: a prompt that fills the window keeps its most
+        recent tokens only, and the token cap shrinks to what is left. Unlike
+        generate_stream this reuses no session KV cache: every batched turn
+        prefills its whole prompt, so an N-token history is read again each turn
+        instead of just the new suffix.
         """
         assert self.tokenizer is not None, "Tokenizer required for batch generation"
         self.model.eval()
@@ -2393,14 +2400,42 @@ class SpectraUniversalEngine:
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
 
-        enc = tok([j["prompt"] for j in jobs], return_tensors='pt', padding=True).to(self.target_device)
-        input_ids = enc.input_ids
-        mask = enc.attention_mask.to(torch.int64)
-        batch, prompt_len = input_ids.shape
-        caps = [max(1, int(j.get("max_new_tokens") or 256)) for j in jobs]
+        # Trim per row, before padding, so one request's window cannot widen another's.
+        model_pos = self.max_model_len
+        windows, rows_ids, caps = [], [], []
+        for job in jobs:
+            window = job.get("context_window")
+            effective = int(window) if (window and int(window) > 0) else model_pos
+            ids = tok(job["prompt"], return_tensors='pt').input_ids[0].tolist()
+            if len(ids) >= effective:
+                ids = ids[-max(1, effective - 64):]
+            cap = max(1, int(job.get("max_new_tokens") or 256))
+            if len(ids) + cap > effective:
+                cap = max(1, effective - len(ids))
+            windows.append(effective)
+            rows_ids.append(ids)
+            caps.append(cap)
+
+        target_context = max(windows)
+        self.active_context_window = target_context
+        if target_context > model_pos:
+            self._ensure_context_scaling(target_context, model_pos)
+
+        lengths = [len(ids) for ids in rows_ids]
+        batch = len(rows_ids)
+        prompt_len = max(lengths)
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else 0
+        input_ids = torch.tensor(
+            [[pad_id] * (prompt_len - n) + ids for n, ids in zip(lengths, rows_ids)],
+            dtype=torch.int64, device=self.target_device)
+        mask = torch.tensor(
+            [[0] * (prompt_len - n) + [1] * n for n in lengths],
+            dtype=torch.int64, device=self.target_device)
         steps = max(caps)
         stop_ids = self.get_stop_token_ids()
-        cache = self.get_optimal_cache(prompt_len + steps, batch_size=batch)
+        # No row can use more than its window, so the cache is provisioned for the
+        # widest row rather than for the padded width plus the longest cap.
+        cache = self.get_optimal_cache(min(target_context, prompt_len + steps), batch_size=batch)
         positions = (mask.cumsum(-1) - 1).clamp(min=0)
         # Each row's own length: prompt_len is the padded width, and reporting that to
         # a client whose prompt is a tenth of the batch would be a wrong number, not a
