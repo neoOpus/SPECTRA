@@ -182,10 +182,9 @@ class BatchScheduler:
         return out
 
     def _collect(self):
-        try:
-            batch = [self._pending.get(timeout=0.5)]
-        except queue.Empty:
-            return []
+        # Blocks until there is work: a timeout here only bought an idle wakeup every
+        # half second, since an empty batch just loops straight back to this queue.
+        batch = [self._pending.get()]
         deadline = time.perf_counter() + BATCH_WINDOW_MS / 1000.0
         while len(batch) < BATCH_SIZE:
             wait = deadline - time.perf_counter()
@@ -200,8 +199,6 @@ class BatchScheduler:
     def _loop(self):
         while True:
             batch = self._collect()
-            if not batch:
-                continue
             queues = [out for _, out, _ in batch]
             # A lone request is not a batch; logging it as one made the steady state
             # read as if every chat turn were batched.
