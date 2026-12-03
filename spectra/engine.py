@@ -63,11 +63,6 @@ class SpectraFusedLinear(nn.Module):
         self.register_buffer("zeros", None)
         self.register_buffer("outlier_idx", None)
         self.register_buffer("outlier_weight", None)
-        # int64/fp32 copies of the outlier and bias tensors, so the decode path does
-        # not re-cast megabytes of outliers 169 times a token. Rebuilt when a buffer
-        # is replaced (the offload path swaps them between layers) or rewritten.
-        self._converted = (None, None, None)
-        self._converted_signature = None
 
         if has_bias:
             self.register_parameter("bias", nn.Parameter(torch.zeros(out_features, dtype=torch.bfloat16)))
@@ -95,25 +90,6 @@ class SpectraFusedLinear(nn.Module):
             self.outlier_idx = outlier_idx
             self.outlier_weight = outlier_weight
 
-    def _converted_params(self):
-        """int64 index and fp32 outlier/bias copies, built once per set of buffers.
-
-        The kernels' casts are no-ops on these; without them a weight's outlier slab
-        (out_features x outliers) is copied from fp16 to fp32 on every call, which
-        across 169 projections is tens of megabytes a token.
-        """
-        sources = (self.outlier_idx, self.outlier_weight, self.bias)
-        signature = tuple(None if t is None else (t.data_ptr(), t._version) for t in sources)
-        if signature != self._converted_signature:
-            idx, weight, bias = sources
-            self._converted = (
-                None if idx is None else idx.long(),
-                None if weight is None else weight.float(),
-                None if bias is None else bias.float(),
-            )
-            self._converted_signature = signature
-        return self._converted
-
     @torch.compiler.disable
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
@@ -124,15 +100,16 @@ class SpectraFusedLinear(nn.Module):
         # returns the caller's dtype, so no view or cast is needed here: each one
         # would be another dispatch on a path that runs 169 times per token.
         if total_tokens == 1:
-            outlier_idx, outlier_w, bias = self._converted_params()
+            # The buffers go in as loaded: the kernels' conversion memo returns the ones
+            # already in the dtype the arithmetic wants and copies each other buffer once.
             return fused_w4a16_gemv_hdsq(
                 x,
                 self.packed_weight,
                 self.scales,
                 self.zeros,
-                bias=bias,
-                outlier_idx=outlier_idx if self.enable_hdsq else None,
-                outlier_w=outlier_w if self.enable_hdsq else None,
+                bias=self.bias,
+                outlier_idx=self.outlier_idx if self.enable_hdsq else None,
+                outlier_w=self.outlier_weight if self.enable_hdsq else None,
             )
 
         # Batched / multi-token tensor core path
