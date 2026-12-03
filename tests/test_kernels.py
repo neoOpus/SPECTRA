@@ -44,7 +44,7 @@ class TestSpectraKernels(unittest.TestCase):
         w_deq, packed_w, scales, z_c, _, _ = self._prepare_quantized_weights(N=128, K=256)
         x = torch.randn(1, 256, dtype=torch.float16, device="cuda")
         ref_out = torch.matmul(x, w_deq.t())
-        kernel_out = fused_w4a16_gemv_hdsq(x, packed_w, scales, z_c, marlin_layout=True)
+        kernel_out = fused_w4a16_gemv_hdsq(x, packed_w, scales, z_c)
         max_diff = torch.max(torch.abs(ref_out - kernel_out)).item()
         self.assertLessEqual(max_diff, 0.05)
 
@@ -53,7 +53,7 @@ class TestSpectraKernels(unittest.TestCase):
         for batch_size in (1, 2, 4, 8):
             x = torch.randn(batch_size, 256, dtype=torch.float16, device="cuda")
             ref_out = torch.matmul(x, w_deq.t())
-            kernel_out = batched_w4a16_gemm(x, packed_w, scales, z_c, marlin_layout=True)
+            kernel_out = batched_w4a16_gemm(x, packed_w, scales, z_c)
             max_diff = torch.max(torch.abs(ref_out - kernel_out)).item()
             self.assertLessEqual(max_diff, 0.05, f"Diff too large for batch size {batch_size}")
 
@@ -64,7 +64,6 @@ class TestSpectraKernels(unittest.TestCase):
         kernel_out = batched_w4a16_gemm(
             x, packed_w, scales, z_c,
             outlier_idx=outlier_idx, outlier_w=outlier_w,
-            marlin_layout=True
         )
         max_diff = torch.max(torch.abs(ref_out - kernel_out)).item()
         self.assertLessEqual(max_diff, 0.05)

@@ -13,20 +13,7 @@ if not defined PY_CMD (
     exit /b 1
 )
 
-if not defined VIRTUAL_ENV (
-    if not exist ".venv" (
-        %PY_CMD% -m venv .venv
-    )
-    if exist ".venv\Scripts\activate.bat" (
-        call .venv\Scripts\activate.bat
-        set "PY_CMD=python"
-    )
-)
-
-%PY_CMD% -c "import torch, transformers, fastapi, uvicorn" >nul 2>nul
-if %ERRORLEVEL% NEQ 0 (
-    %PY_CMD% -m pip install --upgrade pip
-    %PY_CMD% -m pip install -r requirements.txt
-)
-
+rem launch.py checks the version, creates or reuses a virtualenv, installs the
+rem requirements when they are missing and re-runs itself inside that env, so this
+rem script only has to find an interpreter and hand over.
 %PY_CMD% launch.py %*

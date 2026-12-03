@@ -1078,7 +1078,10 @@
         // GGUF files (llama.cpp and friends): listed, never loaded
         const ggufEl = document.getElementById('modal-gguf-models-grid');
         const ggufModels = data.gguf_models || [];
-        if (ggufModels.length === 0) {
+        if (!ggufEl) {
+          // Older cached markup has no GGUF section: skip it instead of throwing and
+          // leaving every other grid on this refresh empty.
+        } else if (ggufModels.length === 0) {
           ggufEl.innerHTML = '<div class="col-span-2 text-center text-xs p-6 text-slate-400 font-mono">No GGUF files found. Point discovery at your llama.cpp folder with ~/.spectra/config.json {"model_roots": [...]} or spectra ui --model-root PATH.</div>';
         } else {
           ggufEl.innerHTML = ggufModels.map(g => `

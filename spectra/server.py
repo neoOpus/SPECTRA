@@ -157,7 +157,11 @@ ACTIVE_ENGINE: Optional[SpectraUniversalEngine] = None
 ACTIVE_MODEL_PATH: Optional[str] = None
 ACTIVE_ENGINE_LOCK = threading.Lock()
 
-BATCH_SIZE = max(1, int(os.environ.get("SPECTRA_BATCH_SIZE", "4")))
+# Measured on the 0.5B container over CPU: one decode step serves 4 rows for 438 ms
+# against 336 ms for one (9.1 tok/s aggregate against 2.9), 8 rows for 519 ms
+# (15.4 tok/s), 16 for 653 ms (24.5 tok/s). Eight keeps the per-row rate above
+# 1.9 tok/s where sixteen is already at 1.5, so that is the default cap.
+BATCH_SIZE = max(1, int(os.environ.get("SPECTRA_BATCH_SIZE", "8")))
 BATCH_WINDOW_MS = float(os.environ.get("SPECTRA_BATCH_WINDOW_MS", "30"))
 
 
@@ -199,7 +203,10 @@ class BatchScheduler:
             if not batch:
                 continue
             queues = [out for _, out, _ in batch]
-            print(f"[SPECTRA Batch] decoding {len(batch)} request(s) together")
+            # A lone request is not a batch; logging it as one made the steady state
+            # read as if every chat turn were batched.
+            if len(batch) > 1:
+                print(f"[SPECTRA Batch] decoding {len(batch)} requests as one batch")
             try:
                 engine = ACTIVE_ENGINE
                 if engine is None:

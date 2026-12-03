@@ -25,7 +25,7 @@ except ImportError:
 
 try:
     from spectra.kernels import fused_w4a16_gemv_hdsq, batched_w4a16_gemm
-except ModuleNotFoundError:  # no Triton wheels here; use the torch fallback
+except ImportError:  # no Triton wheels here, or a broken install: the torch kernels do the same work
     from spectra.kernels_torch import fused_w4a16_gemv_hdsq, batched_w4a16_gemm
 from spectra.hardware import HardwareInspector, HardwareProfile, ExecutionPlan
 
@@ -63,6 +63,11 @@ class SpectraFusedLinear(nn.Module):
         self.register_buffer("zeros", None)
         self.register_buffer("outlier_idx", None)
         self.register_buffer("outlier_weight", None)
+        # int64/fp32 copies of the outlier and bias tensors, so the decode path does
+        # not re-cast megabytes of outliers 169 times a token. Rebuilt when a buffer
+        # is replaced (the offload path swaps them between layers) or rewritten.
+        self._converted = (None, None, None)
+        self._converted_signature = None
 
         if has_bias:
             self.register_parameter("bias", nn.Parameter(torch.zeros(out_features, dtype=torch.bfloat16)))
@@ -90,6 +95,25 @@ class SpectraFusedLinear(nn.Module):
             self.outlier_idx = outlier_idx
             self.outlier_weight = outlier_weight
 
+    def _converted_params(self):
+        """int64 index and fp32 outlier/bias copies, built once per set of buffers.
+
+        The kernels' casts are no-ops on these; without them a weight's outlier slab
+        (out_features x outliers) is copied from fp16 to fp32 on every call, which
+        across 169 projections is tens of megabytes a token.
+        """
+        sources = (self.outlier_idx, self.outlier_weight, self.bias)
+        signature = tuple(None if t is None else (t.data_ptr(), t._version) for t in sources)
+        if signature != self._converted_signature:
+            idx, weight, bias = sources
+            self._converted = (
+                None if idx is None else idx.long(),
+                None if weight is None else weight.float(),
+                None if bias is None else bias.float(),
+            )
+            self._converted_signature = signature
+        return self._converted
+
     @torch.compiler.disable
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
@@ -98,16 +122,16 @@ class SpectraFusedLinear(nn.Module):
 
         # Single-token decode fast path
         if total_tokens == 1:
+            outlier_idx, outlier_w, bias = self._converted_params()
             x_vec = x.view(1, self.in_features)
             y = fused_w4a16_gemv_hdsq(
                 x_vec,
                 self.packed_weight,
                 self.scales,
                 self.zeros,
-                bias=self.bias,
-                outlier_idx=self.outlier_idx if self.enable_hdsq else None,
-                outlier_w=self.outlier_weight if self.enable_hdsq else None,
-                marlin_layout=self.marlin_layout
+                bias=bias,
+                outlier_idx=outlier_idx if self.enable_hdsq else None,
+                outlier_w=outlier_w if self.enable_hdsq else None,
             )
             return y.view(orig_shape[:-1] + (self.out_features,)).to(in_dtype)
 
@@ -120,7 +144,6 @@ class SpectraFusedLinear(nn.Module):
             self.zeros,
             outlier_idx=self.outlier_idx if self.enable_hdsq else None,
             outlier_w=self.outlier_weight if self.enable_hdsq else None,
-            marlin_layout=self.marlin_layout
         )
         if self.bias is not None:
             y = y + self.bias
@@ -1189,9 +1212,21 @@ class SpectraUniversalEngine:
 
         # 7b. Tell the CPU dense cache how much fp32 weight a pass reads. Without it
         # the cache only knows its budget, and streams any single matrix larger than a
-        # quarter of it -- the vocabulary head -- even when every weight fits.
+        # quarter of it -- the vocabulary head -- even when every weight fits. The head is
+        # named separately so a budget that cannot hold the layers keeps it and nothing
+        # else: below the layer footprint a sequential pass reuses no layer weight.
         if plan.target_device == 'cpu':
             from spectra.kernels_torch import set_dense_working_set
+            head_module = None
+            for attr in ('lm_head', 'output_projection', 'output_layer'):
+                candidate = getattr(model, attr, None)
+                if isinstance(candidate, SpectraFusedLinear) and candidate.packed_weight is not None:
+                    head_module = candidate
+                    break
+            if head_module is None and hasattr(model, 'get_output_embeddings'):
+                candidate = model.get_output_embeddings()
+                if isinstance(candidate, SpectraFusedLinear) and candidate.packed_weight is not None:
+                    head_module = candidate
             seen_weights = set()
             working_set = 0
             for module in model.modules():
@@ -1201,8 +1236,16 @@ class SpectraUniversalEngine:
                         continue
                     seen_weights.add(key)
                     working_set += module.out_features * module.in_features * 4
-            set_dense_working_set(working_set)
-            print(f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB")
+            head_bytes = 0 if head_module is None else head_module.out_features * head_module.in_features * 4
+            set_dense_working_set(
+                working_set,
+                head_bytes=head_bytes,
+                head_packed=None if head_module is None else head_module.packed_weight,
+            )
+            note = f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB"
+            if head_bytes:
+                note += f" ({head_bytes / (1024 ** 2):.0f} MiB of it the vocabulary head)"
+            print(note)
 
         # 8. Universal RoPE Initialization across architectures
         for name, mod in model.named_modules():

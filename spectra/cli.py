@@ -129,13 +129,13 @@ def launch_ui_server(
         print(f"[SPECTRA] Pre-loading model: {m_path.name}...")
         try:
             api_engine_load(LoadModelRequest(trdc_path=str(m_path), trust_remote_code=trust_remote_code))
-            print(f"[SPECTRA] Model successfully mounted in GPU VRAM.")
+            print(f"[SPECTRA] Model successfully mounted.")
         except Exception as e:
             print(f"[SPECTRA] Notice: Could not pre-load model: {e}")
 
     # Open the dashboard once the server has bound its port
     if not no_browser:
-        opener = threading.Timer(1.2, lambda: webbrowser.open(f"http://{host}:{chosen_port}"))
+        opener = threading.Timer(1.2, webbrowser.open, args=(f"http://{host}:{chosen_port}",))
         opener.daemon = True
         opener.start()
 

@@ -4,11 +4,16 @@ Triton ships no Windows wheels, so engine.py imports these instead. Every
 container spectra/compressor.py writes is Marlin-packed and the loader always
 unpacks the group zero points, so only that case is handled.
 
-Expanding the nibbles costs ~8x the packed weight bytes, so a dense matrix is
+Expanding the nibbles costs ~4-8x the packed weight bytes, so a dense matrix is
 built once per weight buffer and reused; that is what makes CPU decoding viable.
 All weights share one LRU over a byte budget -- including the vocabulary
 projection, which is read every token and so keeps itself at the front of the
 queue -- and a weight too large to hold is dequantized a row block at a time.
+A weight whose fp32 copy is past the per-entry cap but whose fp16 copy is not is
+kept in half precision rather than streamed: half the bytes, and still resident.
+When the budget cannot hold the layer weights at all, the LRU is not populated:
+the pass is sequential, so entries would be evicted before they were read again.
+Only the head is kept resident in that case and every layer weight is streamed.
 """
 
 import os
@@ -35,6 +40,14 @@ _CACHE_LIMIT: Optional[int] = None
 # Row blocks are dequantized within about this many bytes, so the fp32 staging
 # buffer stays small and cache-resident no matter how big the matrix is.
 _BLOCK_BYTES = 16 * 1024 ** 2
+# A streamed matrix uses far larger blocks. Every block costs its own GEMV dispatch
+# on top of the unpack, and that dead time is large next to a few hundred megabytes of
+# unpack: 16 MiB blocks put 17 dispatches in a vocabulary-head pass, 128 MiB puts 3.
+# Measured over that head, the pass drops from 385 to 265 ms median (269 to 206 ms at
+# its best), while 256 MiB and one whole-matrix block land inside the same noise band
+# for twice the staging. The block stays bounded so a matrix bigger than RAM is never
+# materialized in one piece.
+_STREAM_BLOCK_BYTES = 128 * 1024 ** 2
 # id(packed weight) -> (packed weight, versions, dense fp32 weight). Holding the
 # packed tensor keeps its id from being recycled by a later allocation.
 _CACHE: "OrderedDict[int, tuple]" = OrderedDict()
@@ -43,18 +56,36 @@ _CACHE_BYTES = 0
 # engine.load fills it in; None means unknown, and then the quarter-of-budget cap
 # below still applies to every individual weight.
 _WORKING_SET_BYTES: Optional[int] = None
+# That footprint with the vocabulary head taken out, plus the head's packed buffer.
+# A budget under it reuses nothing at all: the pass is sequential, so each weight is
+# evicted before the next pass asks for it. _dense_weight keeps only the head then.
+_LAYER_BYTES: Optional[int] = None
+_HEAD_PACKED: Optional[torch.Tensor] = None
 
 
-def set_dense_working_set(total_bytes: int) -> None:
+def set_dense_working_set(total_bytes: int, head_bytes: int = 0,
+                          head_packed: Optional[torch.Tensor] = None) -> None:
     """Record the fp32 bytes one pass reads, so a weight that fits is not streamed.
 
     The loader is the only writer: after fusion it can see that a tied head and
     the embedding share one buffer, which no single weight reveals. It lives here
     rather than travelling through the kernel signatures, which mirror the Triton
     ones, and the policy it feeds is this module's cache anyway.
+
+    `head_bytes` and `head_packed` mark the vocabulary projection, which is read once
+    per token and is often most of a step's weight traffic. Without them a budget that
+    cannot hold the layers is handled like any other, which is what the tests of the
+    entry cap exercise; with them the cache keeps just the head instead of thrashing.
     """
-    global _WORKING_SET_BYTES
-    _WORKING_SET_BYTES = max(0, int(total_bytes))
+    global _WORKING_SET_BYTES, _LAYER_BYTES, _HEAD_PACKED
+    total = max(0, int(total_bytes))
+    _WORKING_SET_BYTES = total
+    if head_packed is not None and head_bytes > 0:
+        _LAYER_BYTES = max(0, total - int(head_bytes))
+        _HEAD_PACKED = head_packed
+    else:
+        _LAYER_BYTES = None
+        _HEAD_PACKED = None
 
 
 def _free_ram_bytes() -> int:
@@ -113,75 +144,132 @@ def require_dense_capacity(dense_bytes: int, model_name: str) -> None:
     )
 
 
-def _block_rows(cols: int) -> int:
-    return max(1, _BLOCK_BYTES // max(1, cols * 4))
+def _block_rows(cols: int, elem_size: int = 4, total_bytes: int = _BLOCK_BYTES) -> int:
+    return max(1, total_bytes // max(1, cols * elem_size))
 
 
 def _drop(key: int) -> None:
     global _CACHE_BYTES
     entry = _CACHE.pop(key, None)
     if entry is not None:
-        _CACHE_BYTES -= entry[2].numel() * 4
+        _CACHE_BYTES -= entry[2].numel() * entry[2].element_size()
 
 
 def _dequant_rows(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor,
-                  start: int, end: int) -> torch.Tensor:
-    """Unpack rows [start, end) to fp32 without materializing the other rows."""
+                  start: int, end: int, dtype: torch.dtype = torch.float16) -> torch.Tensor:
+    """Unpack rows [start, end) to `dtype` without materializing the other rows.
+
+    The block is written once, straight from the nibbles: no fp32 staging copy and no
+    full-size temporaries beyond the half-size byte arrays the nibbles come from. The
+    high nibble needs no mask, since `uint8 >> 4` is already 0..15. Half precision is
+    the default because it halves both this write and the read that follows it.
+    """
     rows = end - start
     groups = scales.shape[1]
-    packed = packed_w[start:end].reshape(rows, groups, GROUP_SIZE // 2)
+    half = GROUP_SIZE // 2
     # Marlin layout: low nibbles hold weights 0..15 of a group, high hold 16..31
-    codes = torch.empty((rows, groups, GROUP_SIZE), dtype=torch.float32)
-    codes[..., :GROUP_SIZE // 2] = packed & 0x0F
-    codes[..., GROUP_SIZE // 2:] = (packed >> 4) & 0x0F
-    codes -= zeros[start:end].float().unsqueeze(-1)
-    codes *= scales[start:end].float().unsqueeze(-1)
+    packed = packed_w[start:end].reshape(rows, groups, half)
+    codes = torch.empty((rows, groups, GROUP_SIZE), dtype=dtype)
+    codes[..., :half] = packed & 0x0F
+    codes[..., half:] = packed >> 4
+    codes.sub_(zeros[start:end].to(dtype).unsqueeze(-1))
+    codes.mul_(scales[start:end].to(dtype).unsqueeze(-1))
     return codes.reshape(rows, groups * GROUP_SIZE)
 
 
-def _build_dense(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor) -> torch.Tensor:
+def _build_dense(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor,
+                 dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """Dequantize the whole matrix, one row block at a time so peak stays near one copy."""
     rows, groups = scales.shape
-    dense = torch.empty((rows, groups * GROUP_SIZE), dtype=torch.float32)
-    step = _block_rows(groups * GROUP_SIZE)
+    dense = torch.empty((rows, groups * GROUP_SIZE), dtype=dtype)
+    step = _block_rows(groups * GROUP_SIZE, dense.element_size())
     for start in range(0, rows, step):
         end = min(start + step, rows)
-        dense[start:end] = _dequant_rows(packed_w, scales, zeros, start, end)
+        dense[start:end] = _dequant_rows(packed_w, scales, zeros, start, end, dtype)
     return dense
 
 
 def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor) -> Optional[torch.Tensor]:
-    """Dense fp32 copy of the weight, or None when it should be streamed instead."""
+    """Dense copy of the weight: fp32 normally, fp16 when only that fits, else None.
+
+    None means it should be streamed instead. A budget that cannot hold the layer
+    weights keeps the vocabulary head and nothing else (`head_only` below).
+    """
     global _CACHE_BYTES
 
     rows, groups = scales.shape
     limit = cache_limit_bytes()
     dense_bytes = rows * groups * GROUP_SIZE * 4
-    # One weight may not claim more than a quarter of that budget: caching a matrix
-    # that large would evict everything else on every pass, so it is streamed instead.
-    # That only holds while the whole working set does not fit; when it does, nothing
-    # is evicted and the cap would stream a matrix such as the vocabulary head for
-    # no reason -- its read is most of a step.
-    # A working set of 0 means the loader counted no weights, which is a failed
-    # measurement rather than a model that reads nothing: keep the cap for that.
+    key = id(packed_w)
+    entry = _CACHE.get(key)
+    # What this weight already holds does not compete with its own new copy; counting it
+    # would turn a cached fp32 head into "no room" on the very next call and downgrade it.
+    held = _CACHE_BYTES if entry is None else _CACHE_BYTES - entry[2].numel() * entry[2].element_size()
+
     fits = _WORKING_SET_BYTES is not None and 0 < _WORKING_SET_BYTES <= limit
-    if dense_bytes > limit // 4 and not fits:
-        return None
+    # Under the layer footprint a sequential pass reuses nothing: each weight is evicted
+    # before the next pass reads it, so every insert is paid for and never repaid -- and
+    # a full fp32 rebuild per weight per token is far worse than the fp16 block the
+    # streamed path unpacks instead. Keep the one matrix that does repay it, the head,
+    # and leave the LRU empty so no layer weight is expanded twice.
+    head_only = not fits and _LAYER_BYTES is not None and _LAYER_BYTES > limit
+    dtype = torch.float32
+    if head_only:
+        if packed_w is not _HEAD_PACKED:
+            if entry is not None:
+                _drop(key)
+            return None
+        # The head owns the budget, so only its own size decides: fp32 when it fits,
+        # half precision when only that fits, streamed when neither does.
+        if dense_bytes > limit:
+            dtype = torch.float16
+            if dense_bytes // 2 > limit:
+                return None
+    elif dense_bytes > limit // 4 and not fits:
+        # One weight may not claim more than a quarter of the budget: caching a matrix
+        # that large would evict everything else on every pass, so it is streamed instead.
+        # That only holds while the whole working set does not fit; when it does, nothing
+        # is evicted and the cap would stream a matrix such as the vocabulary head for no
+        # reason -- its read is most of a step. A working set of 0 means the loader counted
+        # no weights, which is a failed measurement rather than a model that reads nothing:
+        # keep the cap for that.
+        #
+        # The footprint is unknown or larger than the budget, so the cap applies -- but
+        # only to a weight that would have to evict something. One that fits in what is
+        # still free costs no other weight its slot, and a matrix read every token (the
+        # vocabulary head read after the layers) must not be streamed for want of it.
+        # Half the budget is the most one such weight may claim, so an unknown footprint
+        # cannot hand the whole cache to a single matrix.
+        room = held + dense_bytes <= limit and dense_bytes <= limit // 2
+        if not room:
+            # Past the cap in fp32, but half precision is half the bytes and may still
+            # keep the whole matrix resident. Streaming would re-expand the packed weight
+            # on every token, which costs much more than the activation cast this adds.
+            if dense_bytes // 2 > limit // 4:
+                return None
+            dtype = torch.float16
 
     # The version counters catch in-place overwrites, which the engine's
     # offload buffers do between layers.
     versions = (packed_w._version, scales._version, zeros._version)
 
-    key = id(packed_w)
-    entry = _CACHE.get(key)
     if entry is not None:
-        if entry[1] == versions:
+        if entry[1] == versions and entry[2].dtype is dtype:
             _CACHE.move_to_end(key)
             return entry[2]
+        # A policy change (the loader filling in the working set) can move a weight
+        # between the fp16 and fp32 copies; rebuild at the dtype now wanted.
         _drop(key)
 
-    dense = _build_dense(packed_w, scales, zeros)
-    nbytes = dense_bytes
+    if head_only:
+        # The head is all this policy keeps; a copy made under an earlier policy would
+        # take its room and never be read again.
+        for stale in list(_CACHE):
+            if stale != key:
+                _drop(stale)
+
+    dense = _build_dense(packed_w, scales, zeros, dtype)
+    nbytes = dense.numel() * dense.element_size()
     while _CACHE and _CACHE_BYTES + nbytes > limit:
         _drop(next(iter(_CACHE)))
     _CACHE[key] = (packed_w, versions, dense)
@@ -191,13 +279,20 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
 
 def _streamed_project(x: torch.Tensor, packed_w: torch.Tensor, scales: torch.Tensor,
                       zeros: torch.Tensor) -> torch.Tensor:
-    """Dequantize one row block at a time and project it while it is still hot."""
+    """Dequantize one row block at a time and project it while it is still hot.
+
+    The blocks are half precision: the unpack writes half the bytes and the GEMV reads
+    half of them, while the result is accumulated back in fp32. Only the activation is
+    cast, once, instead of every block being cast back up.
+    """
     rows, groups = scales.shape
     out = torch.empty((x.shape[0], rows), dtype=torch.float32)
-    step = _block_rows(groups * GROUP_SIZE)
+    step = _block_rows(groups * GROUP_SIZE, 2, _STREAM_BLOCK_BYTES)
+    half_x = x.to(torch.float16)
     for start in range(0, rows, step):
         end = min(start + step, rows)
-        out[:, start:end] = F.linear(x, _dequant_rows(packed_w, scales, zeros, start, end))
+        block = _dequant_rows(packed_w, scales, zeros, start, end)
+        out[:, start:end] = F.linear(half_x, block).float()
     return out
 
 
@@ -206,7 +301,14 @@ def _project(a: torch.Tensor, packed_w: torch.Tensor, scales: torch.Tensor, zero
              bias: Optional[torch.Tensor]) -> torch.Tensor:
     x = a.float()
     dense = _dense_weight(packed_w, scales, zeros)
-    out = _streamed_project(x, packed_w, scales, zeros) if dense is None else F.linear(x, dense)
+    if dense is None:
+        out = _streamed_project(x, packed_w, scales, zeros)
+    elif dense.dtype is torch.float32:
+        out = F.linear(x, dense)
+    else:
+        # A half-precision copy only exists to fit the budget. Casting the activation
+        # (1 x K) per call is far cheaper than casting the weight (N x K) back.
+        out = F.linear(x.to(dense.dtype), dense).float()
     if outlier_idx is not None and outlier_w is not None:
         # HDSQ columns are stored exactly and zeroed in the 4-bit copy, so add them
         out += F.linear(x[:, outlier_idx.long()], outlier_w.float())
@@ -223,7 +325,6 @@ def fused_w4a16_gemv_hdsq(
     bias: Optional[torch.Tensor] = None,
     outlier_idx: Optional[torch.Tensor] = None,
     outlier_w: Optional[torch.Tensor] = None,
-    marlin_layout: bool = False,  # accepted for kernel-signature parity; always Marlin
 ) -> torch.Tensor:
     """Single-token decode path. Applies bias itself, like the Triton kernel."""
     a = x.reshape(-1, x.shape[-1])
@@ -238,7 +339,6 @@ def batched_w4a16_gemm(
     zeros: torch.Tensor,
     outlier_idx: Optional[torch.Tensor] = None,
     outlier_w: Optional[torch.Tensor] = None,
-    marlin_layout: bool = False,  # accepted for kernel-signature parity; always Marlin
 ) -> torch.Tensor:
     """Batched/prefill path. Bias is added by the caller, as engine.py does."""
     flat = a.reshape(-1, a.shape[-1])

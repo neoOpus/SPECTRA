@@ -138,7 +138,6 @@ def fused_w4a16_gemv_hdsq(
     outlier_idx: Optional[torch.Tensor] = None,
     outlier_w: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
-    marlin_layout: bool = False
 ) -> torch.Tensor:
     orig_dim = x.ndim
     if orig_dim == 1:
@@ -337,7 +336,6 @@ def batched_w4a16_gemm(
     zeros: torch.Tensor,
     outlier_idx: Optional[torch.Tensor] = None,
     outlier_w: Optional[torch.Tensor] = None,
-    marlin_layout: bool = False
 ) -> torch.Tensor:
     orig_shape = a.shape
     M = a.numel() // a.shape[-1]
