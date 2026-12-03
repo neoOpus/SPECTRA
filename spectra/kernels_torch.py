@@ -32,11 +32,15 @@ GROUP_SIZE = 32
 #
 # The budget follows the machine instead of a fixed 8 GiB, which was both too
 # large for a host that could not spare it and too small for a bigger model: it
-# is the RAM free when the first weight is dequantized, less a reserve for the
-# activations, KV cache and staging copy that a weight expansion allocates.
+# is the RAM free at load, less a reserve for the activations, KV cache and
+# staging copy that a weight expansion allocates. It is resolved once, before the
+# weights are read, so one figure drives both the load check and the cache and
+# neither moves as the model's own residency grows.
 # SPECTRA_DENSE_CACHE_MB overrides it, and a value of 0 caches nothing.
 _WORKING_RESERVE_BYTES = 1024 ** 3
 _CACHE_LIMIT: Optional[int] = None
+# Which of those two produced _CACHE_LIMIT, for the log line and the load check.
+_CACHE_SOURCE: Optional[str] = None
 # Row blocks are dequantized within about this many bytes, so the fp32 staging
 # buffer stays small and cache-resident no matter how big the matrix is.
 _BLOCK_BYTES = 16 * 1024 ** 2
@@ -56,14 +60,14 @@ _CACHE_BYTES = 0
 # engine.load fills it in; None means unknown, and then the quarter-of-budget cap
 # below still applies to every individual weight.
 _WORKING_SET_BYTES: Optional[int] = None
-# That footprint with the vocabulary head taken out, plus the head's packed buffer.
-# A budget under it reuses nothing at all: the pass is sequential, so each weight is
-# evicted before the next pass asks for it. _dense_weight keeps only the head then.
-_LAYER_BYTES: Optional[int] = None
+# The vocabulary projection's packed buffer, once the loader has named it. A budget
+# under the whole footprint reuses no layer weight at all: the pass is sequential, so
+# each is evicted before the next pass asks for it. The head is the one matrix that
+# repays its expansion, and _dense_weight keeps it and nothing else then.
 _HEAD_PACKED: Optional[torch.Tensor] = None
 
 
-def set_dense_working_set(total_bytes: int, head_bytes: int = 0,
+def set_dense_working_set(total_bytes: int,
                           head_packed: Optional[torch.Tensor] = None) -> None:
     """Record the fp32 bytes one pass reads, so a weight that fits is not streamed.
 
@@ -72,20 +76,14 @@ def set_dense_working_set(total_bytes: int, head_bytes: int = 0,
     rather than travelling through the kernel signatures, which mirror the Triton
     ones, and the policy it feeds is this module's cache anyway.
 
-    `head_bytes` and `head_packed` mark the vocabulary projection, which is read once
-    per token and is often most of a step's weight traffic. Without them a budget that
-    cannot hold the layers is handled like any other, which is what the tests of the
-    entry cap exercise; with them the cache keeps just the head instead of thrashing.
+    Naming `head_packed` marks the vocabulary projection, which is read once per
+    token and is often most of a step's weight traffic. A budget under the whole
+    footprint then keeps just that matrix instead of thrashing; unnamed, the weight
+    is handled like any other, which is the case the entry-cap tests exercise.
     """
-    global _WORKING_SET_BYTES, _LAYER_BYTES, _HEAD_PACKED
-    total = max(0, int(total_bytes))
-    _WORKING_SET_BYTES = total
-    if head_packed is not None and head_bytes > 0:
-        _LAYER_BYTES = max(0, total - int(head_bytes))
-        _HEAD_PACKED = head_packed
-    else:
-        _LAYER_BYTES = None
-        _HEAD_PACKED = None
+    global _WORKING_SET_BYTES, _HEAD_PACKED
+    _WORKING_SET_BYTES = max(0, int(total_bytes))
+    _HEAD_PACKED = head_packed
 
 
 def _free_ram_bytes() -> int:
@@ -103,18 +101,22 @@ def _cache_override() -> Optional[int]:
 
 
 def cache_limit_bytes() -> int:
-    """Byte budget for dense fp32 copies, resolved once from the RAM free at first use."""
-    global _CACHE_LIMIT
+    """Byte budget for dense fp32 copies, resolved once from the RAM free at load."""
+    global _CACHE_LIMIT, _CACHE_SOURCE
     if _CACHE_LIMIT is None:
         override = _cache_override()
-        _CACHE_LIMIT = override if override is not None else max(0, _free_ram_bytes() - _WORKING_RESERVE_BYTES)
+        if override is not None:
+            _CACHE_LIMIT, _CACHE_SOURCE = override, "override"
+        else:
+            _CACHE_LIMIT = max(0, _free_ram_bytes() - _WORKING_RESERVE_BYTES)
+            _CACHE_SOURCE = "ram"
     return _CACHE_LIMIT
 
 
 def cache_budget_note() -> str:
     """Where the budget came from, for the load log."""
     limit = cache_limit_bytes()
-    if _cache_override() is not None:
+    if _CACHE_SOURCE == "override":
         return f"{limit / 1024 ** 3:.1f} GiB (SPECTRA_DENSE_CACHE_MB)"
     return f"{limit / 1024 ** 3:.1f} GiB (free RAM less a {_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB reserve)"
 
@@ -123,22 +125,22 @@ def require_dense_capacity(dense_bytes: int, model_name: str) -> None:
     """Refuse a model whose fp32 copies cannot fit, before anything is allocated.
 
     Otherwise the cache fills, drops a layer it needs again on the very next token,
-    and the process can die mid-decode. An explicit SPECTRA_DENSE_CACHE_MB counts as
-    consent to spend that much RAM and stream the rest, so it skips this check.
+    and the process can die mid-decode. The budget is the same RAM probe less the
+    same reserve, so this compares against it instead of probing a second time. An
+    explicit SPECTRA_DENSE_CACHE_MB counts as consent to spend that much RAM and
+    stream the rest, so it skips this check.
     """
-    if _cache_override() is not None:
-        return
-    free = _free_ram_bytes()
-    if dense_bytes + _WORKING_RESERVE_BYTES <= free:
+    limit = cache_limit_bytes()
+    if _CACHE_SOURCE == "override" or dense_bytes <= limit:
         return
     total = psutil.virtual_memory().total
     raise MemoryError(
         f"Refusing to load '{model_name}': the CPU kernels expand its 4-bit weights to "
-        f"{dense_bytes / 1024 ** 3:.1f} GiB of fp32, which does not fit in the "
-        f"{free / 1024 ** 3:.1f} GiB of RAM free ({total / 1024 ** 3:.1f} GiB installed, "
-        f"{_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB of it kept for activations, the KV cache "
-        f"and the weight-expansion staging copy). Free "
-        f"{(dense_bytes + _WORKING_RESERVE_BYTES - free) / 1024 ** 3:.1f} GiB or load a smaller "
+        f"{dense_bytes / 1024 ** 3:.1f} GiB of fp32, and the dense cache budget is "
+        f"{limit / 1024 ** 3:.1f} GiB (the RAM free at load less "
+        f"{_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB kept for activations, the KV cache "
+        f"and the weight-expansion staging copy; {total / 1024 ** 3:.1f} GiB installed). "
+        f"Free {(dense_bytes - limit) / 1024 ** 3:.1f} GiB or load a smaller "
         f"model. To try anyway, set SPECTRA_DENSE_CACHE_MB to the megabytes you are willing to "
         f"spend; weights that do not fit are dequantized on every use."
     )
@@ -215,7 +217,7 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     # re-expanded with them (measured at 1.6 GiB: 2458 ms/token, against 328 at the
     # derived budget). Keep the one matrix that does repay it, the head, and leave the
     # LRU empty so no layer weight is expanded twice.
-    head_only = not fits and _LAYER_BYTES is not None
+    head_only = not fits and _HEAD_PACKED is not None
     dtype = torch.float32
     if head_only:
         if packed_w is not _HEAD_PACKED:

@@ -1239,7 +1239,6 @@ class SpectraUniversalEngine:
             head_bytes = 0 if head_module is None else head_module.out_features * head_module.in_features * 4
             set_dense_working_set(
                 working_set,
-                head_bytes=head_bytes,
                 head_packed=None if head_module is None else head_module.packed_weight,
             )
             note = f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB"

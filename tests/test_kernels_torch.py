@@ -57,8 +57,8 @@ class CacheCase(unittest.TestCase):
         kt._CACHE.clear()
         kt._CACHE_BYTES = 0
         kt._CACHE_LIMIT = None
+        kt._CACHE_SOURCE = None
         kt._WORKING_SET_BYTES = None
-        kt._LAYER_BYTES = None
         kt._HEAD_PACKED = None
 
     def use_cache_mb(self, mb):
@@ -276,8 +276,7 @@ class TestDenseCache(CacheCase):
         head = _quantize(400, 256)
         layer_bytes = 6 * 256 * 256 * 4
         head_bytes = 400 * 256 * 4
-        kt.set_dense_working_set(layer_bytes + head_bytes, head_bytes=head_bytes,
-                                 head_packed=head[0])
+        kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
 
         self.assertIsNone(kt._dense_weight(*layers[0]), "no layer weight may be kept")
         first_head = kt._dense_weight(*head)
@@ -299,8 +298,7 @@ class TestDenseCache(CacheCase):
         head = _quantize(400, 256)
         layer_bytes = 6 * 256 * 256 * 4
         head_bytes = 400 * 256 * 4
-        kt.set_dense_working_set(layer_bytes + head_bytes, head_bytes=head_bytes,
-                                 head_packed=head[0])
+        kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
 
         self.assertTrue(all(kt._dense_weight(*layer) is not None for layer in layers))
         self.assertIsNotNone(kt._dense_weight(*head))
@@ -316,8 +314,7 @@ class TestDenseCache(CacheCase):
         head = _quantize(900, 256)
         layer_bytes = 6 * 256 * 256 * 4
         head_bytes = 900 * 256 * 4
-        kt.set_dense_working_set(layer_bytes + head_bytes, head_bytes=head_bytes,
-                                 head_packed=head[0])
+        kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
         self.assertLessEqual(layer_bytes, 2 * 1024 ** 2, "the layers alone must fit")
         self.assertGreater(layer_bytes + head_bytes, 2 * 1024 ** 2, "both must not")
 
@@ -332,7 +329,7 @@ class TestDenseCache(CacheCase):
         self.use_cache_mb(1)
         head = _quantize(1200, 256)  # 1200 KiB fp32, 600 KiB fp16
         head_bytes = 1200 * 256 * 4
-        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4, head_bytes=head_bytes,
+        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4,
                                  head_packed=head[0])
 
         dense = kt._dense_weight(*head)
@@ -344,7 +341,7 @@ class TestDenseCache(CacheCase):
         self.use_cache_mb(1)
         head = _quantize(2400, 256)  # 2.4 MiB fp32, 1.2 MiB fp16, both over 1 MiB
         head_bytes = 2400 * 256 * 4
-        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4, head_bytes=head_bytes,
+        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4,
                                  head_packed=head[0])
 
         self.assertIsNone(kt._dense_weight(*head))
