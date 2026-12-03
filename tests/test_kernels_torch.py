@@ -306,6 +306,26 @@ class TestDenseCache(CacheCase):
         self.assertIsNotNone(kt._dense_weight(*head))
         self.assert_cached_bytes(layer_bytes + head_bytes)
 
+    def test_a_budget_that_fits_the_layers_but_not_the_head_keeps_the_head(self):
+        # The zone just under the working set: the layers fit in 2 MiB on their own, but
+        # not alongside the head, so keeping both evicts the head every step and rebuilds
+        # it with the rest. Measured at 1.6 GiB: 2458 ms/token that way against 1410 with
+        # the layers streamed, so the head -- the one weight every token reads -- stays.
+        self.use_cache_mb(2)
+        layers = [_quantize(256, 256) for _ in range(6)]
+        head = _quantize(900, 256)
+        layer_bytes = 6 * 256 * 256 * 4
+        head_bytes = 900 * 256 * 4
+        kt.set_dense_working_set(layer_bytes + head_bytes, head_bytes=head_bytes,
+                                 head_packed=head[0])
+        self.assertLessEqual(layer_bytes, 2 * 1024 ** 2, "the layers alone must fit")
+        self.assertGreater(layer_bytes + head_bytes, 2 * 1024 ** 2, "both must not")
+
+        for layer in layers:
+            self.assertIsNone(kt._dense_weight(*layer), "a layer that would evict the head streams")
+        self.assertIsNotNone(kt._dense_weight(*head))
+        self.assert_cached_bytes(head_bytes)
+
     def test_the_head_is_pinned_in_half_precision_when_fp32_does_not_fit(self):
         # Below the layer set, and the head alone is over the budget in fp32: half the
         # bytes keep it resident, which still beats re-expanding 151936 rows a token.

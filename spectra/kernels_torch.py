@@ -207,12 +207,15 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     held = _CACHE_BYTES if entry is None else _CACHE_BYTES - entry[2].numel() * entry[2].element_size()
 
     fits = _WORKING_SET_BYTES is not None and 0 < _WORKING_SET_BYTES <= limit
-    # Under the layer footprint a sequential pass reuses nothing: each weight is evicted
+    # Under the working set a sequential pass reuses nothing: each weight is evicted
     # before the next pass reads it, so every insert is paid for and never repaid -- and
     # a full fp32 rebuild per weight per token is far worse than the fp16 block the
-    # streamed path unpacks instead. Keep the one matrix that does repay it, the head,
-    # and leave the LRU empty so no layer weight is expanded twice.
-    head_only = not fits and _LAYER_BYTES is not None and _LAYER_BYTES > limit
+    # streamed path unpacks instead. The zone just below the set is the worst of it: the
+    # layers fit, but not alongside the head, so the head is evicted every step and
+    # re-expanded with them (measured at 1.6 GiB: 2458 ms/token, against 328 at the
+    # derived budget). Keep the one matrix that does repay it, the head, and leave the
+    # LRU empty so no layer weight is expanded twice.
+    head_only = not fits and _LAYER_BYTES is not None
     dtype = torch.float32
     if head_only:
         if packed_w is not _HEAD_PACKED:
@@ -234,12 +237,11 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # no weights, which is a failed measurement rather than a model that reads nothing:
         # keep the cap for that.
         #
-        # The footprint is unknown or larger than the budget, so the cap applies -- but
-        # only to a weight that would have to evict something. One that fits in what is
-        # still free costs no other weight its slot, and a matrix read every token (the
-        # vocabulary head read after the layers) must not be streamed for want of it.
-        # Half the budget is the most one such weight may claim, so an unknown footprint
-        # cannot hand the whole cache to a single matrix.
+        # This is the unknown-footprint case (a loader that registered no head, so there is
+        # no matrix to single out), and the cap applies -- but only to a weight that would
+        # have to evict something. One that fits in what is still free costs no other
+        # weight its slot, and half the budget is the most one such weight may claim, so an
+        # unknown footprint cannot hand the whole cache to a single matrix.
         room = held + dense_bytes <= limit and dense_bytes <= limit // 2
         if not room:
             # Past the cap in fp32, but half precision is half the bytes and may still
