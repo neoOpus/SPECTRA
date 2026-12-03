@@ -58,6 +58,7 @@ class CacheCase(unittest.TestCase):
         kt._CACHE_BYTES = 0
         kt._CACHE_LIMIT = None
         kt._CACHE_SOURCE = None
+        kt._PACKED_BYTES = None
         kt._WORKING_SET_BYTES = None
         kt._HEAD_PACKED = None
 
@@ -389,6 +390,26 @@ class TestCacheBudget(CacheCase):
             self.assertEqual(
                 kt.cache_limit_bytes(), 9 * 1024 ** 3 - RESERVE, "the budget must not resize mid-run"
             )
+
+    def test_the_packed_weights_are_charged_to_the_budget(self):
+        # The container is streamed in after the probe, so its bytes are not part of the
+        # RAM that was free when the budget was measured. Left out, a large model's
+        # budget over-commits and the overflow goes to the pagefile.
+        packed = 300 * 1024 ** 2
+        with mock.patch.object(kt, "_free_ram_bytes", return_value=9 * 1024 ** 3):
+            kt.set_packed_footprint(packed)
+            self.assertEqual(kt.cache_limit_bytes(), 9 * 1024 ** 3 - RESERVE - packed)
+            self.assertIn("packed", kt.cache_budget_note())
+            with self.assertRaises(MemoryError) as caught:
+                kt.require_dense_capacity(9 * 1024 ** 3 - RESERVE, "tight.trdc")
+        self.assertIn("packed", str(caught.exception))
+
+    def test_a_footprint_set_after_the_budget_is_fixed_changes_nothing(self):
+        with mock.patch.object(kt, "_free_ram_bytes", return_value=9 * 1024 ** 3):
+            self.assertEqual(kt.cache_limit_bytes(), 9 * 1024 ** 3 - RESERVE)
+            kt.set_packed_footprint(1024 ** 3)
+            self.assertEqual(kt.cache_limit_bytes(), 9 * 1024 ** 3 - RESERVE,
+                             "one figure for the run: the loader sets it before the probe")
 
     def test_budget_never_goes_negative(self):
         with mock.patch.object(kt, "_free_ram_bytes", return_value=RESERVE // 4):

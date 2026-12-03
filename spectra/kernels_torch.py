@@ -38,6 +38,11 @@ GROUP_SIZE = 32
 # neither moves as the model's own residency grows.
 # SPECTRA_DENSE_CACHE_MB overrides it, and a value of 0 caches nothing.
 _WORKING_RESERVE_BYTES = 1024 ** 3
+# The packed weights are streamed into memory after that probe is taken, so they are not
+# part of the RAM that was free when it ran. Charged to the reserve, they keep the budget
+# from promising memory the pagefile would have to cover; engine.load fills this in from
+# the container index, before the budget is first resolved.
+_PACKED_BYTES: Optional[int] = None
 _CACHE_LIMIT: Optional[int] = None
 # Which of those two produced _CACHE_LIMIT, for the log line and the load check.
 _CACHE_SOURCE: Optional[str] = None
@@ -100,6 +105,22 @@ def _cache_override() -> Optional[int]:
         raise ValueError(f"SPECTRA_DENSE_CACHE_MB must be a number of megabytes, got {raw!r}")
 
 
+def set_packed_footprint(total_bytes: int) -> None:
+    """Record the packed weights that will be resident, so the budget charges them.
+
+    Call before the budget is first resolved: it is one figure for the whole run, and a
+    figure that moved as the model loaded would be the very churn it exists to avoid.
+    """
+    global _PACKED_BYTES
+    if _CACHE_LIMIT is None:
+        _PACKED_BYTES = max(0, int(total_bytes))
+
+
+def reserved_bytes() -> int:
+    """What the budget holds back: activations, KV cache, staging, packed weights."""
+    return _WORKING_RESERVE_BYTES + (_PACKED_BYTES or 0)
+
+
 def cache_limit_bytes() -> int:
     """Byte budget for dense fp32 copies, resolved once from the RAM free at load."""
     global _CACHE_LIMIT, _CACHE_SOURCE
@@ -108,7 +129,7 @@ def cache_limit_bytes() -> int:
         if override is not None:
             _CACHE_LIMIT, _CACHE_SOURCE = override, "override"
         else:
-            _CACHE_LIMIT = max(0, _free_ram_bytes() - _WORKING_RESERVE_BYTES)
+            _CACHE_LIMIT = max(0, _free_ram_bytes() - reserved_bytes())
             _CACHE_SOURCE = "ram"
     return _CACHE_LIMIT
 
@@ -118,6 +139,10 @@ def cache_budget_note() -> str:
     limit = cache_limit_bytes()
     if _CACHE_SOURCE == "override":
         return f"{limit / 1024 ** 3:.1f} GiB (SPECTRA_DENSE_CACHE_MB)"
+    if _PACKED_BYTES:
+        return (f"{limit / 1024 ** 3:.1f} GiB (free RAM less a "
+                f"{_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB reserve and "
+                f"{_PACKED_BYTES / 1024 ** 3:.2f} GiB of packed weights)")
     return f"{limit / 1024 ** 3:.1f} GiB (free RAM less a {_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB reserve)"
 
 
@@ -134,12 +159,16 @@ def require_dense_capacity(dense_bytes: int, model_name: str) -> None:
     if _CACHE_SOURCE == "override" or dense_bytes <= limit:
         return
     total = psutil.virtual_memory().total
+    reserve = (f"{_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB kept for activations, the KV "
+               f"cache and the weight-expansion staging copy")
+    if _PACKED_BYTES:
+        reserve += (f" and {_PACKED_BYTES / 1024 ** 3:.2f} GiB of packed weights, which were "
+                    f"still on disk when it was measured")
     raise MemoryError(
         f"Refusing to load '{model_name}': the CPU kernels expand its 4-bit weights to "
         f"{dense_bytes / 1024 ** 3:.1f} GiB of fp32, and the dense cache budget is "
-        f"{limit / 1024 ** 3:.1f} GiB (the RAM free at load less "
-        f"{_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB kept for activations, the KV cache "
-        f"and the weight-expansion staging copy; {total / 1024 ** 3:.1f} GiB installed). "
+        f"{limit / 1024 ** 3:.1f} GiB (the RAM free at load less {reserve}; "
+        f"{total / 1024 ** 3:.1f} GiB installed). "
         f"Free {(dense_bytes - limit) / 1024 ** 3:.1f} GiB or load a smaller "
         f"model. To try anyway, set SPECTRA_DENSE_CACHE_MB to the megabytes you are willing to "
         f"spend; weights that do not fit are dequantized on every use."

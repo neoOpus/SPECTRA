@@ -947,14 +947,26 @@ class SpectraUniversalEngine:
         # so a container that also stores lm_head counts a tied head twice: it errs high,
         # the safe direction for a check that must run before anything is allocated.
         if plan.target_device == 'cpu':
-            from spectra.kernels_torch import cache_budget_note, require_dense_capacity
+            from spectra.kernels_torch import (cache_budget_note, require_dense_capacity,
+                                               set_packed_footprint)
             dense_need = 0
+            packed_need = 0
             for meta in tensors.values():
                 if meta['type'] in ('q4_g32_hdsq', 'q4_g32'):
                     rows, cols = meta['shape'][:2]
                     dense_need += rows * cols * 4
+                    packed_need += sum(meta.get(key, 0) for key in
+                                       ('packed_len', 'scale_len',
+                                        'outlier_idx_len', 'outlier_w_len'))
+                    # Zero points are stored packed and expanded to one byte per code.
+                    packed_need += meta.get('zero_len', 0) * (2 if meta.get('zero_packed') else 1)
                 else:
-                    dense_need += meta.get('total_len', 0)
+                    total_len = meta.get('total_len', 0)
+                    dense_need += total_len
+                    packed_need += total_len
+            # Those buffers are streamed in below, after the free-RAM probe the budget reads,
+            # so they are charged to it instead of being assumed to be part of free RAM.
+            set_packed_footprint(packed_need)
             print(f"[SPECTRA] Dense weight cache budget: {cache_budget_note()}")
             require_dense_capacity(dense_need, trdc_path.name)
 
