@@ -40,6 +40,23 @@ def _dense_reference(packed: torch.Tensor, scales: torch.Tensor, zeros: torch.Te
     return ((codes - zeros.float().unsqueeze(-1)) * scales.float().unsqueeze(-1)).flatten(1)
 
 
+def _compressor_shaped(rows: int, cols: int, outlier_cols, scale: float = 1.0):
+    """Codes whose outlier columns dequantize to exactly zero, as the compressor leaves them.
+
+    Scale 1 and zero point 0 make a code equal its dequantized value, so clearing a
+    column's nibble zeroes that input feature and the exact value can be written back.
+    """
+    packed, _, zeros = _quantize(rows, cols)
+    packed = packed.clone()
+    scales = torch.full_like(_quantize(rows, cols)[1], scale)
+    zeros = torch.zeros_like(zeros)
+    half = kt.GROUP_SIZE // 2
+    for col in outlier_cols:
+        group, within = divmod(col, kt.GROUP_SIZE)
+        packed[:, group, within % half] &= 0xF0 if within < half else 0x0F
+    return packed, scales, zeros
+
+
 class CacheCase(unittest.TestCase):
     """Resets the module-level cache between tests and pins the budget by override."""
 
@@ -55,6 +72,8 @@ class CacheCase(unittest.TestCase):
 
     def _clear(self):
         kt._CACHE.clear()
+        kt._MERGED.clear()
+        kt._CONVERTED.clear()
         kt._CACHE_BYTES = 0
         kt._CACHE_LIMIT = None
         kt._CACHE_SOURCE = None
@@ -116,6 +135,8 @@ class TestDenseCache(CacheCase):
         self.use_cache_mb(8)
         cached = kt.batched_w4a16_gemm(a, packed, scales, zeros, **kwargs)
         self.assertEqual(len(kt._CACHE), 1)
+        self.assertNotIn(id(packed), kt._MERGED,
+                         "columns that were not zeroed must keep their 4-bit values")
 
         self.use_cache_mb(0.001)
         streamed = kt.batched_w4a16_gemm(a, packed, scales, zeros, **kwargs)
@@ -379,6 +400,102 @@ class TestDenseCache(CacheCase):
         self.assertIsNot(before, after, "a rewritten weight must not serve the stale dense copy")
         torch.testing.assert_close(after, _dense_reference(packed, scales, zeros))
         self.assertEqual(len(kt._CACHE), 1)
+
+
+    def test_zeroed_outlier_columns_ride_in_the_dense_copy(self):
+        # The compressor zeroes the outlier columns before quantizing, so their exact
+        # values can be written into the fp32 copy and one GEMV replaces the gather,
+        # the second GEMV and the add. Only that shape of container may take it.
+        rows, cols = 40, 96
+        idx = torch.tensor([1, 17, 90])
+        packed, scales, zeros = _compressor_shaped(rows, cols, idx.tolist())
+        outlier_w = torch.randn(rows, idx.numel())
+        x = torch.randn(1, cols)
+
+        self.use_cache_mb(8)
+        y = kt.fused_w4a16_gemv_hdsq(x, packed, scales, zeros,
+                                     outlier_idx=idx, outlier_w=outlier_w)
+
+        self.assertIn(id(packed), kt._MERGED, "the merge must be taken for zeroed columns")
+        expected = _dense_reference(packed, scales, zeros)
+        expected[:, idx] = outlier_w
+        torch.testing.assert_close(y, x @ expected.t(), **HALF_TOL)
+
+    def test_zeroed_outlier_columns_ride_in_a_half_precision_copy_too(self):
+        # The fp16 copy exists only to keep a weight resident when its fp32 copy does not
+        # fit, and it rounds every entry of the matrix already. Folding 14 outlier columns
+        # into it therefore adds no error class the copy did not have: fp16's 10-bit
+        # mantissa holds bf16 outlier values (8-bit mantissa, far inside fp16's range) at
+        # least as well as the 4-bit codes around them, and the gather, the second GEMV
+        # and the add still go away.
+        rows, cols = 800, 256
+        idx = torch.tensor([1, 17, 90, 255])
+        packed, scales, zeros = _compressor_shaped(rows, cols, idx.tolist())
+        outlier_w = torch.randn(rows, idx.numel()) * 8.0  # the outliers are the large ones
+        x = torch.randn(1, cols)
+
+        self.use_cache_mb(2)
+        kt.set_dense_working_set(4 * 1024 ** 2)  # above the budget, so the entry cap applies
+        self._fill_with_layer_weights(4)  # no room left for this weight's fp32 copy
+        y = kt.fused_w4a16_gemv_hdsq(x, packed, scales, zeros,
+                                     outlier_idx=idx, outlier_w=outlier_w)
+
+        dense = kt._CACHE[id(packed)][2]
+        self.assertIs(dense.dtype, torch.float16, "the weight must land in the half copy")
+        self.assertIn(id(packed), kt._MERGED, "the half copy must take the merge too")
+        self.assertTrue(torch.equal(dense[:, idx], outlier_w.half()),
+                        "the folded columns must hold the rounded outliers exactly")
+
+        # Served from the cache on the next token, and the slab must not be added on top.
+        again = kt.fused_w4a16_gemv_hdsq(x, packed, scales, zeros,
+                                         outlier_idx=idx, outlier_w=outlier_w)
+        self.assertIs(kt._CACHE[id(packed)][2], dense)
+        self.assertTrue(torch.equal(again, y), "a merged copy must not be counted twice")
+
+        # The additive path over that same half copy: the compressor left these columns
+        # dequantizing to zero, so clearing them restores the pre-merge matrix, and the
+        # outlier slab is projected in fp32 exactly as _project does for a streamed weight.
+        unfolded = dense.clone()
+        unfolded[:, idx] = 0
+        additive = (x.half() @ unfolded.t()).float() + x[:, idx] @ outlier_w.t()
+        # Folding rounds those columns, and CPU fp16 GEMM accumulates at ~1e-3 of the result
+        # scale: 20 draws put the largest disagreement at 0.24, all under 1% of the biggest
+        # weight here. A slab added twice, or not folded at all, moves the result by tens.
+        atol = 1e-2 * dense.float().abs().max().item()
+        torch.testing.assert_close(y, additive, rtol=1e-2, atol=atol)
+
+        # And the arithmetic itself, against an exact unpack of the same codes.
+        expected = _dense_reference(packed, scales, zeros)
+        expected[:, idx] = outlier_w
+        torch.testing.assert_close(y, x @ expected.t(), rtol=1e-2, atol=atol)
+
+
+    def test_the_batched_path_converts_the_outlier_slab_once(self):
+        # Prefill hands the buffers over as loaded, so without a cache every weight's
+        # slab is cast per forward: 169 of them, ~31 MB of fp32 per prefill here. Count
+        # the copies rather than timing them, since the slab is what gets re-cast.
+        rows, cols = 40, 96
+        packed, scales, zeros = _quantize(rows, cols, zero=6)
+        idx = torch.tensor([1, 17, 90])
+        slab = torch.randn(rows, idx.numel()).to(torch.bfloat16)
+        a = torch.randn(4, cols)
+
+        self.use_cache_mb(8)
+        first = kt.batched_w4a16_gemm(a, packed, scales, zeros, outlier_idx=idx, outlier_w=slab)
+        self.assertEqual(len(kt._CONVERTED), 1,
+                         "the slab needs converting; the index is already int64")
+        converted = kt._CONVERTED[id(slab)][2]
+        self.assertIs(converted.dtype, torch.float32)
+
+        second = kt.batched_w4a16_gemm(a, packed, scales, zeros, outlier_idx=idx, outlier_w=slab)
+        self.assertIs(kt._CONVERTED[id(slab)][2], converted, "the next forward must not re-cast")
+        torch.testing.assert_close(second, first)
+
+        slab[0, 0] += 1.0  # the offload path rewrites these buffers between layers
+        third = kt.batched_w4a16_gemm(a, packed, scales, zeros, outlier_idx=idx, outlier_w=slab)
+        self.assertIsNot(kt._CONVERTED[id(slab)][2], converted, "a rewritten slab is re-cast")
+        expected = a @ _dense_reference(packed, scales, zeros).t() + a[:, idx] @ slab.float().t()
+        torch.testing.assert_close(third, expected, rtol=1e-5, atol=1e-5)
 
 
 class TestCacheBudget(CacheCase):

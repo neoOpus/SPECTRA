@@ -120,12 +120,13 @@ class SpectraFusedLinear(nn.Module):
         in_dtype = x.dtype
         total_tokens = x.numel() // self.in_features
 
-        # Single-token decode fast path
+        # Single-token decode fast path. The kernel reshapes both ends itself and
+        # returns the caller's dtype, so no view or cast is needed here: each one
+        # would be another dispatch on a path that runs 169 times per token.
         if total_tokens == 1:
             outlier_idx, outlier_w, bias = self._converted_params()
-            x_vec = x.view(1, self.in_features)
-            y = fused_w4a16_gemv_hdsq(
-                x_vec,
+            return fused_w4a16_gemv_hdsq(
+                x,
                 self.packed_weight,
                 self.scales,
                 self.zeros,
@@ -133,7 +134,6 @@ class SpectraFusedLinear(nn.Module):
                 outlier_idx=outlier_idx if self.enable_hdsq else None,
                 outlier_w=outlier_w if self.enable_hdsq else None,
             )
-            return y.view(orig_shape[:-1] + (self.out_features,)).to(in_dtype)
 
         # Batched / multi-token tensor core path
         x_2d = x.reshape(total_tokens, self.in_features)

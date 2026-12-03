@@ -61,6 +61,17 @@ _STREAM_BLOCK_BYTES = 128 * 1024 ** 2
 # packed tensor keeps its id from being recycled by a later allocation.
 _CACHE: "OrderedDict[int, tuple]" = OrderedDict()
 _CACHE_BYTES = 0
+# Entries whose cached copy already carries the HDSQ outlier columns, so a projection
+# needs neither the gather nor the second GEMV.
+_MERGED: set = set()
+# id(outlier tensor) -> (tensor, (data_ptr, version), converted copy). The engine's decode
+# path converts the outlier index and slab once per weight and hands the results in, but
+# the batched/prefill path passes the buffers as loaded, and a prefill re-casts every one
+# of 169 slabs -- about 31 MB of fp32 per forward for this model. One copy per buffer,
+# rebuilt when the data or the version changes (the offload path swaps them between
+# layers), bounded the same way the dense cache is.
+_CONVERTED_MAX = 512
+_CONVERTED: "OrderedDict[int, tuple]" = OrderedDict()
 # fp32 bytes the model will ask for across one pass, deduplicated by weight buffer.
 # engine.load fills it in; None means unknown, and then the quarter-of-budget cap
 # below still applies to every individual weight.
@@ -179,8 +190,40 @@ def _block_rows(cols: int, elem_size: int = 4, total_bytes: int = _BLOCK_BYTES) 
     return max(1, total_bytes // max(1, cols * elem_size))
 
 
+def _converted(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """`tensor` at `dtype`, converted once per buffer rather than once per call.
+
+    Holding the source tensor keeps its id from being recycled, and the data pointer
+    catches an in-place rebind that leaves the version counter alone, exactly as the
+    dense cache's signature does.
+    """
+    if tensor.dtype is dtype:
+        return tensor
+    key = id(tensor)
+    signature = (tensor.data_ptr(), tensor._version)
+    entry = _CONVERTED.get(key)
+    if entry is not None and entry[0] is tensor and entry[1] == signature:
+        _CONVERTED.move_to_end(key)
+        return entry[2]
+    converted = tensor.to(dtype)
+    _CONVERTED[key] = (tensor, signature, converted)
+    _CONVERTED.move_to_end(key)
+    while len(_CONVERTED) > _CONVERTED_MAX:
+        _CONVERTED.popitem(last=False)
+    return converted
+
+
+def _outlier_inputs(outlier_idx: Optional[torch.Tensor],
+                    outlier_w: Optional[torch.Tensor]) -> tuple:
+    """The int64 index and fp32 slab every path's arithmetic wants."""
+    if outlier_idx is None or outlier_w is None:
+        return None, None
+    return _converted(outlier_idx, torch.int64), _converted(outlier_w, torch.float32)
+
+
 def _drop(key: int) -> None:
     global _CACHE_BYTES
+    _MERGED.discard(key)
     entry = _CACHE.pop(key, None)
     if entry is not None:
         _CACHE_BYTES -= entry[2].numel() * entry[2].element_size()
@@ -209,22 +252,47 @@ def _dequant_rows(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
 
 
 def _build_dense(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor,
-                 dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """Dequantize the whole matrix, one row block at a time so peak stays near one copy."""
+                 dtype: torch.dtype = torch.float32,
+                 outlier_idx: Optional[torch.Tensor] = None,
+                 outlier_w: Optional[torch.Tensor] = None) -> tuple:
+    """Dequantize the whole matrix, one row block at a time so peak stays near one copy.
+
+    Returns the copy and whether it carries the HDSQ columns. The compressor zeroes
+    those columns before quantizing, so dequantizing gives exact zeros there and
+    writing the stored values back makes one GEMV equal to the GEMV plus the separate
+    outlier projection -- saving the gather, the second GEMV and the add every decode
+    step. A container that did not zero them (another quantizer's) keeps the values
+    and the caller adds the outliers separately, so the merge is only taken when it
+    cannot change the result. The half-precision copy takes it too: fp16 rounds every
+    entry of that copy anyway, so 14 columns at a 10-bit mantissa add no error class
+    next to a base that came from 4-bit codes -- and the outliers themselves are stored
+    bf16, which fp16 holds exactly except for the handful whose exponent fp16 lacks
+    (weight magnitudes sit far inside fp16's range).
+    """
     rows, groups = scales.shape
     dense = torch.empty((rows, groups * GROUP_SIZE), dtype=dtype)
     step = _block_rows(groups * GROUP_SIZE, dense.element_size())
     for start in range(0, rows, step):
         end = min(start + step, rows)
         dense[start:end] = _dequant_rows(packed_w, scales, zeros, start, end, dtype)
-    return dense
+    if outlier_idx is None or outlier_w is None:
+        return dense, False
+    idx = outlier_idx.long()
+    if dense[:, idx].any():
+        return dense, False
+    dense[:, idx] = outlier_w.to(dense.dtype)
+    return dense, True
 
 
-def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor) -> Optional[torch.Tensor]:
+def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor,
+                  outlier_idx: Optional[torch.Tensor] = None,
+                  outlier_w: Optional[torch.Tensor] = None) -> Optional[torch.Tensor]:
     """Dense copy of the weight: fp32 normally, fp16 when only that fits, else None.
 
     None means it should be streamed instead. A budget that cannot hold the layer
-    weights keeps the vocabulary head and nothing else (`head_only` below).
+    weights keeps the vocabulary head and nothing else (`head_only` below). Passing
+    the outliers folds them into the cached copy -- fp32 or half precision -- and
+    records it in _MERGED, so the caller skips the separate projection.
     """
     global _CACHE_BYTES
 
@@ -301,12 +369,14 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
             if stale != key:
                 _drop(stale)
 
-    dense = _build_dense(packed_w, scales, zeros, dtype)
+    dense, merged = _build_dense(packed_w, scales, zeros, dtype, outlier_idx, outlier_w)
     nbytes = dense.numel() * dense.element_size()
     while _CACHE and _CACHE_BYTES + nbytes > limit:
         _drop(next(iter(_CACHE)))
     _CACHE[key] = (packed_w, versions, dense)
     _CACHE_BYTES += nbytes
+    if merged:
+        _MERGED.add(key)
     return dense
 
 
@@ -333,20 +403,29 @@ def _project(a: torch.Tensor, packed_w: torch.Tensor, scales: torch.Tensor, zero
              outlier_idx: Optional[torch.Tensor], outlier_w: Optional[torch.Tensor],
              bias: Optional[torch.Tensor]) -> torch.Tensor:
     x = a.float()
-    dense = _dense_weight(packed_w, scales, zeros)
+    # One conversion for both consumers below: the merge writes these values into the
+    # dense copy and the unmerged path projects them. A caller that already converted
+    # (the engine's decode fast path) gets its tensors straight back.
+    if outlier_idx is not None and outlier_w is not None:
+        outlier_idx, outlier_w = _outlier_inputs(outlier_idx, outlier_w)
+    dense = _dense_weight(packed_w, scales, zeros, outlier_idx, outlier_w)
     if dense is None:
         out = _streamed_project(x, packed_w, scales, zeros)
+        if bias is not None:
+            out += bias.float()
     elif dense.dtype is torch.float32:
-        out = F.linear(x, dense)
+        # bias rides in the GEMM epilogue instead of a second full-size pass
+        out = F.linear(x, dense, None if bias is None else bias.float())
     else:
         # A half-precision copy only exists to fit the budget. Casting the activation
         # (1 x K) per call is far cheaper than casting the weight (N x K) back.
         out = F.linear(x.to(dense.dtype), dense).float()
-    if outlier_idx is not None and outlier_w is not None:
-        # HDSQ columns are stored exactly and zeroed in the 4-bit copy, so add them
-        out += F.linear(x[:, outlier_idx.long()], outlier_w.float())
-    if bias is not None:
-        out += bias.float()
+        if bias is not None:
+            out += bias.float()
+    if outlier_idx is not None and outlier_w is not None and id(packed_w) not in _MERGED:
+        # A merged copy -- fp32 or the half-precision one -- already holds these
+        # columns; a streamed block does not, so add their contribution separately.
+        out += F.linear(x[:, outlier_idx], outlier_w)
     return out
 
 
