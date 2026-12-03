@@ -74,12 +74,13 @@ _CACHE_BYTES = 0
 # Entries whose cached copy already carries the HDSQ outlier columns, so a projection
 # needs neither the gather nor the second GEMV.
 _MERGED: set = set()
-# id(outlier tensor) -> (tensor, (data_ptr, version), converted copy). The engine's decode
-# path converts the outlier index and slab once per weight and hands the results in, but
-# the batched/prefill path passes the buffers as loaded, and a prefill re-casts every one
-# of 169 slabs -- about 31 MB of fp32 per forward for this model. One copy per buffer,
-# rebuilt when the data or the version changes (the offload path swaps them between
-# layers), bounded the same way the dense cache is.
+# id(buffer) -> (buffer, (data_ptr, version), converted copy), for the int64 outlier index,
+# the fp32 outlier slab and the fp32 bias. Both paths hand their buffers over as loaded, so
+# without this a prefill re-casts every one of 169 slabs, ~31 MB of fp32 per forward here.
+# Holding the buffer keeps its id from being recycled, and an entry is rebuilt when the data,
+# the pointer or the version changes (the offload path rewrites the buffers between layers).
+# A prefill plus a decode settles at 241 entries on this model -- 169 slabs and 72 biases --
+# which leaves the bound room for another path's buffers without evicting these.
 _CONVERTED_MAX = 512
 _CONVERTED: "OrderedDict[int, tuple]" = OrderedDict()
 # Dense-weight bytes the model will ask for across one pass, deduplicated by buffer.
@@ -210,11 +211,13 @@ def _converted(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 
     Holding the source tensor keeps its id from being recycled, and the data pointer
     catches an in-place rebind that leaves the version counter alone, exactly as the
-    dense cache's signature does.
+    dense cache's signature does. The dtype is part of the key: a bias is wanted at the
+    activation's dtype by the decode path and at fp32 by the streamed one, and one
+    entry cannot answer both.
     """
     if tensor.dtype is dtype:
         return tensor
-    key = id(tensor)
+    key = (id(tensor), dtype)
     signature = (tensor.data_ptr(), tensor._version)
     entry = _CONVERTED.get(key)
     if entry is not None and entry[0] is tensor and entry[1] == signature:
@@ -413,13 +416,24 @@ def _streamed_project(x: torch.Tensor, packed_w: torch.Tensor, scales: torch.Ten
 def _project(a: torch.Tensor, packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor,
              outlier_idx: Optional[torch.Tensor], outlier_w: Optional[torch.Tensor],
              bias: Optional[torch.Tensor]) -> torch.Tensor:
-    x = a.float()
     # One conversion for both consumers below: the merge writes these values into the
-    # dense copy and the unmerged path projects them. A caller that already converted
-    # (the engine's decode fast path) gets its tensors straight back.
+    # dense copy and the unmerged path projects them. A buffer already in the wanted
+    # dtype comes straight back, so passing the module's buffers as loaded is free.
     if outlier_idx is not None and outlier_w is not None:
         outlier_idx, outlier_w = _outlier_inputs(outlier_idx, outlier_w)
     dense = _dense_weight(packed_w, scales, zeros, outlier_idx, outlier_w)
+    single = a.shape[0] == 1
+    if dense is not None and single and id(packed_w) in _MERGED:
+        # Decode with the outliers already folded into the copy: cast the activation
+        # straight to the stored dtype, and let one addmm apply the GEMM and the bias
+        # together. The fp32 activation, the second cast and the separate bias add are
+        # three dispatches per projection, and there are 169 projections a token.
+        weight = dense
+        x = a.to(dense.dtype)
+        if bias is None:
+            return torch.mm(x, dense.t()).float()
+        return torch.addmm(_converted(bias, dense.dtype), x, dense.t()).float()
+    x = a.float()
     if dense is None:
         out = _streamed_project(x, packed_w, scales, zeros)
     else:
@@ -428,11 +442,15 @@ def _project(a: torch.Tensor, packed_w: torch.Tensor, scales: torch.Tensor, zero
         # fraction of the fp32 rate (a 4864x896 layer takes 49 ms at 64 rows, 8.8 ms as
         # fp32), so prefill casts that one copy up for the call. Over a 64-token prefill
         # of the 0.5B model that is 1595 ms against 1222 all-fp32, where the half GEMM
-        # path took 4337; the decode step is 292 ms/token against 352.
-        weight = dense if x.shape[0] == 1 else dense.float()
+        # path took 4337. Decode is a wash between the two stores -- 277 ms/token here
+        # against 276.7 all-fp32 on this container -- and the half copy is what keeps the
+        # set resident to begin with.
+        weight = dense if single else dense.float()
         out = F.linear(x.to(weight.dtype), weight).float()
     if bias is not None:
-        out += bias.float()
+        # One copy per buffer, like the outliers: an fp32 bias is added as it stands, a
+        # bf16 one is converted once instead of allocating a cast on every token.
+        out += _converted(bias, torch.float32)
     if outlier_idx is not None and outlier_w is not None and id(packed_w) not in _MERGED:
         # A merged copy already holds these columns; a streamed block does not, so add
         # their contribution separately.
@@ -450,7 +468,7 @@ def fused_w4a16_gemv_hdsq(
     outlier_w: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Single-token decode path. Applies bias itself, like the Triton kernel."""
-    a = x.reshape(-1, x.shape[-1])
+    a = x if x.dim() == 2 else x.reshape(-1, x.shape[-1])
     out = _project(a, packed_w, scales, zeros, outlier_idx, outlier_w, bias)
     return out.to(x.dtype).reshape(x.shape[:-1] + (packed_w.shape[0],))
 

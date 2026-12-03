@@ -486,20 +486,24 @@ class TestDenseCache(CacheCase):
         slab = torch.randn(rows, idx.numel()).to(torch.bfloat16)
         a = torch.randn(4, cols)
 
+        def converted():
+            """What the memo holds for this slab, keyed by buffer id and dtype."""
+            return kt._CONVERTED[(id(slab), torch.float32)][2]
+
         self.use_cache_mb(8)
         first = kt.batched_w4a16_gemm(a, packed, scales, zeros, outlier_idx=idx, outlier_w=slab)
         self.assertEqual(len(kt._CONVERTED), 1,
                          "the slab needs converting; the index is already int64")
-        converted = kt._CONVERTED[id(slab)][2]
-        self.assertIs(converted.dtype, torch.float32)
+        copy = converted()
+        self.assertIs(copy.dtype, torch.float32)
 
         second = kt.batched_w4a16_gemm(a, packed, scales, zeros, outlier_idx=idx, outlier_w=slab)
-        self.assertIs(kt._CONVERTED[id(slab)][2], converted, "the next forward must not re-cast")
+        self.assertIs(converted(), copy, "the next forward must not re-cast")
         torch.testing.assert_close(second, first)
 
         slab[0, 0] += 1.0  # the offload path rewrites these buffers between layers
         third = kt.batched_w4a16_gemm(a, packed, scales, zeros, outlier_idx=idx, outlier_w=slab)
-        self.assertIsNot(kt._CONVERTED[id(slab)][2], converted, "a rewritten slab is re-cast")
+        self.assertIsNot(converted(), copy, "a rewritten slab is re-cast")
         expected = a @ _dense_reference(packed, scales, zeros).t() + a[:, idx] @ slab.float().t()
         torch.testing.assert_close(third, expected, rtol=1e-5, atol=1e-5)
 
@@ -566,6 +570,18 @@ class TestCacheBudget(CacheCase):
         self.use_cache_mb(512)
         with mock.patch.object(kt, "_free_ram_bytes", return_value=1024 ** 3):
             kt.require_dense_capacity(64 * 1024 ** 3, "streamed.trdc")
+
+
+class TestConversionMemoPerDtype(CacheCase):
+    """A bias is wanted at two dtypes; one entry used to answer both, wrongly."""
+
+    def test_fp32_and_fp16_entries_do_not_collide(self):
+        slab = torch.randn(4, dtype=torch.bfloat16)
+        as_fp32 = kt._converted(slab, torch.float32)
+        as_fp16 = kt._converted(slab, torch.float16)
+        self.assertEqual(as_fp32.dtype, torch.float32)
+        self.assertEqual(as_fp16.dtype, torch.float16)
+        self.assertIs(kt._converted(slab, torch.float32), as_fp32)
 
 
 if __name__ == "__main__":
