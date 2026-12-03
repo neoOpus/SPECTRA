@@ -54,7 +54,8 @@ STATS = {}  # name -> [seconds, calls, timed inside forward]
 
 # One measured generation: its last chunk, prefill time, wall time, and how much
 # of the decode a profiler window covered (zero when none ran).
-Run = namedtuple("Run", "last first_at wall window_s window_steps")
+Run = namedtuple("Run", "last first_at wall window_s window_steps window_stats",
+                 defaults=(None,))
 
 
 def add(name, dt, inner=False):
@@ -186,6 +187,7 @@ def consume(engine, prompt, tokens, profiler=None, window=OP_WINDOW):
     window_start = None
     window_s = 0.0
     window_steps = 0
+    window_stats = None
     last = {}
     for chunk in engine.generate_stream(prompt=prompt, max_new_tokens=tokens):
         if first_at is None:
@@ -199,8 +201,13 @@ def consume(engine, prompt, tokens, profiler=None, window=OP_WINDOW):
             if window_steps == window:
                 profiler.stop()
                 window_s = time.perf_counter() - window_start
+                # The component timers over exactly the steps the profiler captured,
+                # so the two accounts describe the same window rather than one extra
+                # token of it.
+                window_stats = {name: list(entry) for name, entry in STATS.items()}
         last = chunk
-    return Run(last, first_at, time.perf_counter() - start, window_s, window_steps)
+    return Run(last, first_at, time.perf_counter() - start, window_s, window_steps,
+               window_stats)
 
 
 def median_stats(snapshots):
@@ -290,7 +297,49 @@ def dispatch_cost():
         print(f"  {name:<16} {(time.perf_counter() - start) / reps * 1e6:>6.2f} us/call")
 
 
-def report_ops(prof, steps, window_s, baseline_ms):
+def python_split(profiler, steps):
+    """cProfile tottime per step, grouped by where the code lives.
+
+    Taken from a pass with no torch.profiler attached: the op table records aten and
+    nothing of the interpreter, so this is what fills in the Python side. Shares are
+    the honest part of it -- cProfile inflates every call it sees.
+    """
+    buckets = {}
+    for (filename, _line, _func), (_cc, _nc, tottime, _ct, _callers) in \
+            pstats.Stats(profiler).stats.items():
+        bucket = _source(filename)
+        buckets[bucket] = buckets.get(bucket, 0.0) + tottime
+    return {name: seconds / max(1, steps) * 1000 for name, seconds in buckets.items()}
+
+
+def _source(filename: str) -> str:
+    """Which layer of the stack a frame lives in.
+
+    The checkout's own path contains the project name, so site-packages has to be
+    peeled off before anything is matched against `spectra/`; otherwise every torch
+    and transformers frame reads as engine code.
+    """
+    name = filename.replace("\\", "/").lower()
+    if name in ("~", "<string>", ""):
+        return "C calls (aten & co)"
+    if "/site-packages/" in name:
+        tail = name.split("/site-packages/", 1)[1]
+        package = tail.split("/", 1)[0]
+        if package == "tokenizers" or "tokenization_" in tail:
+            return "tokenizer (transformers)"
+        if package == "transformers":
+            return "model python (transformers)"
+        if package in ("torch", "torchgen"):
+            return "torch python glue"
+        return "site-packages/other"
+    if name.endswith("/spectra/bench.py"):
+        return "bench harness (its own timers)"
+    if "/spectra/" in name:
+        return "engine glue (spectra)"
+    return "interpreter/other"
+
+
+def report_ops(prof, steps, window_s, baseline_ms, window_stats=None, python_buckets=None):
     """Attribute every recorded event to its nearest op-group ancestor.
 
     Profiler scopes nest (a layer's mlp contains gate_proj), so an event's own
@@ -351,6 +400,30 @@ def report_ops(prof, steps, window_s, baseline_ms):
     print(f"  {'total (profiled wall)':<32} {profiled_ms:>13.2f} {covered:>7.1f}%")
     print(f"  shares are of a step the profiler made {inflation:.1f}x longer; 'outside module"
           " scopes' is aten, 'unaccounted' is the wall clock no event covered")
+
+    if window_stats is not None or python_buckets:
+        # The rows above are self times of events; the interpreter between them is not
+        # an event at all. Each candidate is measured on its own rather than split out
+        # of the remainder, so they overlap (bookkeeping lands inside recorded spans
+        # too) and are not meant to sum to the unaccounted row.
+        overhead = profiled_ms - baseline_ms
+        print(f"\n[ops] what the {gap:.1f} ms/step residual is made of -- each row measured"
+              f" on its own, so they overlap and do not add up")
+        print(f"  {'source':<30} {'ms/step':>9} {'of step':>8}  measured by")
+        print(f"  {'profiler bookkeeping':<30} {overhead:>9.2f}"
+              f" {overhead / profiled_ms * 100:>7.1f}%  same steps, no profiler; drift included")
+        if window_stats:
+            tokenizer_ms = window_stats.get("detokenize", (0.0,))[0] / steps * 1000
+            forward_ms = window_stats.get("forward", (0.0,))[0] / steps * 1000
+            print(f"  {'tokenizer.decode':<30} {tokenizer_ms:>9.2f}"
+                  f" {tokenizer_ms / profiled_ms * 100:>7.1f}%  perf_counter, this window")
+            print(f"  {'forward() wall, all layers':<30} {forward_ms:>9.2f}"
+                  f" {forward_ms / profiled_ms * 100:>7.1f}%  perf_counter, this window")
+        for name, ms in sorted((python_buckets or {}).items(), key=lambda kv: -kv[1]):
+            print(f"  {name:<30} {ms:>9.2f}"
+                  f" {ms / profiled_ms * 100:>7.1f}%  cProfile tottime, no profiler")
+        print(f"  the quotient that is left after subtracting every candidate here is not"
+              f" model work either: it is the interpreter and the profiler itself")
 
     print("\n[ops] top ops by self time, inside their group"
           " -- already counted in the rows above, not extra")
@@ -896,7 +969,10 @@ def main():
         })
 
         ops_run = None
+        py_buckets = None
         if args.ops:
+            if profiler:  # --profile: the Python side the op table cannot record
+                py_buckets = python_split(profiler, steps)
             ops_undo = install_ops(engine)
             ops_prof = torch.profiler.profile(
                 activities=[torch.profiler.ProfilerActivity.CPU]
@@ -909,7 +985,8 @@ def main():
             restore()
 
     if ops_run is not None and ops_run.window_steps:
-        report_ops(ops_prof, ops_run.window_steps, ops_run.window_s, baseline_ms)
+        report_ops(ops_prof, ops_run.window_steps, ops_run.window_s, baseline_ms,
+                   window_stats=ops_run.window_stats, python_buckets=py_buckets)
         dispatch_cost()
         projection_floor(engine)
     if args.prefill:
