@@ -328,21 +328,29 @@ def report_ops(prof, steps, window_s, baseline_ms):
           f"-- the number to quote")
     print(f"[ops] profiled   {profiled_ms:.1f} ms/step, {events / steps:.0f} recorded "
           f"events/step -- {inflation:.1f}x the unprofiled wall (profiler overhead)")
-    print(f"  {'group':<30} {'prof ms/step':>13} {'share':>8}")
+    print(f"  {'group':<32} {'prof ms/step':>13} {'share':>8}")
     kernels = 0.0
     for name in OP_GROUPS:
         per = totals.get(name, 0.0) / steps * 1000
         if per <= 0:
             continue
         kernels += per
-        print(f"  {name:<30} {per:>13.2f} {per / profiled_ms * 100:>7.1f}%")
+        print(f"  {name:<32} {per:>13.2f} {per / profiled_ms * 100:>7.1f}%")
 
     per = unscoped / steps * 1000
-    print(f"  {'outside module scopes (aten)':<30} {per:>13.2f} {per / profiled_ms * 100:>7.1f}%")
-    print(f"  {'groups subtotal':<30} {kernels:>13.2f} {kernels / profiled_ms * 100:>7.1f}%")
-    print(f"  {'recorded total (profiled)':<30} {profiled_ms:>13.2f} {'100.0%':>8}")
-    print(f"  shares are of a step the profiler made {inflation:.1f}x longer;"
-          " 'outside module scopes' is aten, not Python")
+    print(f"  {'outside module scopes (aten)':<32} {per:>13.2f} {per / profiled_ms * 100:>7.1f}%")
+    print(f"  {'groups subtotal':<32} {kernels:>13.2f} {kernels / profiled_ms * 100:>7.1f}%")
+    # The rows above are self times of recorded events, but the window is wall clock and
+    # a CPU profiler records nothing for the interpreter. That residual -- the Python
+    # between steps plus the profiler's own bookkeeping -- gets its own row so the table
+    # accounts for the whole step. It is a remainder, not a measurement: a reader must not
+    # take it for model work, and the share is derived so a bad split cannot hide.
+    gap = max(0.0, profiled_ms - kernels - per)
+    covered = (kernels + per + gap) / profiled_ms * 100 if profiled_ms else 0.0
+    print(f"  {'unaccounted (nothing recorded)':<32} {gap:>13.2f} {gap / profiled_ms * 100:>7.1f}%")
+    print(f"  {'total (profiled wall)':<32} {profiled_ms:>13.2f} {covered:>7.1f}%")
+    print(f"  shares are of a step the profiler made {inflation:.1f}x longer; 'outside module"
+          " scopes' is aten, 'unaccounted' is the wall clock no event covered")
 
     print("\n[ops] top ops by self time, inside their group"
           " -- already counted in the rows above, not extra")
@@ -365,17 +373,16 @@ def projection_floor(engine):
     all_mods = [m for m in engine.model.modules() if isinstance(m, E.SpectraFusedLinear)]
     if not all_mods:
         return
-    widest = max(m.in_features for m in all_mods)
-    x = torch.zeros(1, widest, dtype=torch.float32)
-    dense = {id(m): kt._dense_weight(m.packed_weight, m.scales, m.zeros) for m in all_mods}
-    streamed = sum(1 for d in dense.values() if d is None)
     # A streamed weight has no dense copy to time against, so it cannot join the
     # GEMV floor; F.linear would be handed None otherwise.
+    dense = {id(m): kt._dense_weight(m.packed_weight, m.scales, m.zeros) for m in all_mods}
     mods = [m for m in all_mods if dense[id(m)] is not None]
+    streamed = len(all_mods) - len(mods)
     if not mods:
         print(f"\n[ops] all {streamed} projections streamed at this budget; "
               "no cached GEMV floor to measure")
         return
+    x = torch.zeros(1, max(m.in_features for m in mods), dtype=torch.float32)
 
     def best_of(fn, passes=3):
         times = []
