@@ -16,9 +16,16 @@ import torch
 import spectra.kernels_torch as kt
 
 RESERVE = kt._WORKING_RESERVE_BYTES
-# Every dense copy is half precision and a streamed weight is unpacked the same way,
-# so both paths carry the rounding an exact fp32 unpack does not.
-HALF_TOL = dict(rtol=1e-2, atol=1e-2)
+# A cached copy and the streamed blocks hold the same half-precision values in the same
+# accumulation order, so those two agree bit for bit -- zero difference over 200 random
+# packings. The tolerance guards a reordering, not rounding.
+SAME_PATH_TOL = dict(rtol=1e-5, atol=1e-5)
+# Against the exact fp32 unpack the difference is half-precision accumulation: ~5e-3
+# absolute where a row of the product lands near zero, 6.0e-4 of the output scale
+# elsewhere, so rtol carries the scale and atol the near-zero rows. atol=3e-3 fails 10
+# elements of the 200 packings; 4e-3 passes but spends 92% of the bound, leaving no
+# margin for the fresh packing each run draws. 5e-3 tops out at 74%.
+REFERENCE_TOL = dict(rtol=1e-3, atol=5e-3)
 
 
 def _quantize(rows: int, cols: int, zero: int = 0, scale: float = 1.0 / 16.0):
@@ -107,8 +114,8 @@ class TestDenseCache(CacheCase):
         self.assertEqual(len(kt._CACHE), 0, "the tiny budget must force the streamed path")
 
         expected = x @ _dense_reference(packed, scales, zeros).t()
-        torch.testing.assert_close(streamed, cached, **HALF_TOL)
-        torch.testing.assert_close(streamed, expected, **HALF_TOL)
+        torch.testing.assert_close(streamed, cached, **SAME_PATH_TOL)
+        torch.testing.assert_close(streamed, expected, **REFERENCE_TOL)
 
     def test_streamed_blocks_are_unpacked_to_half_precision(self):
         # The streamed path keeps its blocks in fp16: the unpack writes half the bytes
@@ -121,7 +128,19 @@ class TestDenseCache(CacheCase):
         self.assertIs(block.dtype, torch.float16)
         self.assertEqual(tuple(block.shape), (8, cols))
         reference = _dense_reference(packed, scales, zeros)[:8]
-        torch.testing.assert_close(block.float(), reference, **HALF_TOL)
+        torch.testing.assert_close(block.float(), reference, **SAME_PATH_TOL)
+
+    def test_the_fp32_build_is_exact(self):
+        # Every other comparison in this class allows half-precision slack; this pins the
+        # unpack arithmetic itself, so a change in the build or in the reference has to
+        # show up here instead of hiding inside a tolerance.
+        for rows, cols, zero in ((64, 256, 5), (8, 32, 0)):
+            with self.subTest(rows=rows, cols=cols):
+                packed, scales, zeros = _quantize(rows, cols, zero=zero)
+                dense, merged = kt._build_dense(packed, scales, zeros, torch.float32)
+                self.assertFalse(merged, "no outliers were passed, so nothing merges")
+                self.assertTrue(torch.equal(dense, _dense_reference(packed, scales, zeros)),
+                                "the fp32 build must reproduce the exact unpack")
 
     def test_parity_holds_for_batches_bias_and_hdsq_outliers(self):
         rows, cols = 40, 96
@@ -143,21 +162,23 @@ class TestDenseCache(CacheCase):
         self.assertEqual(len(kt._CACHE), 0)
 
         expected = a @ _dense_reference(packed, scales, zeros).t() + a[:, outlier_idx] @ outlier_w.t()
-        torch.testing.assert_close(streamed, cached, **HALF_TOL)
-        torch.testing.assert_close(streamed, expected, **HALF_TOL)
+        # A batched GEMM and a block-wise stream disagree at a half ulp per output, unlike
+        # the single-token pair, so this one is judged against the reference tolerance.
+        torch.testing.assert_close(streamed, cached, **REFERENCE_TOL)
+        torch.testing.assert_close(streamed, expected, **REFERENCE_TOL)
 
         # Bias travels through the single-token entry point only, as in engine.py.
         self.use_cache_mb(8)
         cached_gemv = kt.fused_w4a16_gemv_hdsq(a[:1], packed, scales, zeros, bias=bias, **kwargs)
         self.use_cache_mb(0.001)
         streamed_gemv = kt.fused_w4a16_gemv_hdsq(a[:1], packed, scales, zeros, bias=bias, **kwargs)
-        torch.testing.assert_close(streamed_gemv, cached_gemv, **HALF_TOL)
+        torch.testing.assert_close(streamed_gemv, cached_gemv, **SAME_PATH_TOL)
         expected_gemv = (
             a[:1] @ _dense_reference(packed, scales, zeros).t()
             + a[:1, outlier_idx] @ outlier_w.t()
             + bias
         )
-        torch.testing.assert_close(streamed_gemv, expected_gemv, **HALF_TOL)
+        torch.testing.assert_close(streamed_gemv, expected_gemv, **REFERENCE_TOL)
 
     def test_a_weight_over_the_quarter_cap_is_streamed_while_the_set_does_not_fit(self):
         # 1 MiB budget: one entry may claim at most 256 KiB of the cache and no single
@@ -246,8 +267,8 @@ class TestDenseCache(CacheCase):
         self.assertEqual(len(kt._CACHE), 0)
 
         expected = x @ _dense_reference(packed, scales, zeros).t()
-        torch.testing.assert_close(cached, expected, rtol=1e-2, atol=5e-3)
-        torch.testing.assert_close(cached, streamed, rtol=1e-2, atol=5e-3)
+        torch.testing.assert_close(cached, expected, **REFERENCE_TOL)
+        torch.testing.assert_close(cached, streamed, **SAME_PATH_TOL)
 
     def test_a_weight_over_the_cap_is_cached_when_it_fits_the_free_budget(self):
         # The reported run, scaled down: a 519 MiB vocabulary head inside a 2070 MiB
@@ -399,7 +420,8 @@ class TestDenseCache(CacheCase):
         after = kt._dense_weight(packed, scales, zeros)
 
         self.assertIsNot(before, after, "a rewritten weight must not serve the stale dense copy")
-        torch.testing.assert_close(after.float(), _dense_reference(packed, scales, zeros), **HALF_TOL)
+        torch.testing.assert_close(after.float(), _dense_reference(packed, scales, zeros),
+                                   **REFERENCE_TOL)
         self.assertEqual(len(kt._CACHE), 1)
 
 
