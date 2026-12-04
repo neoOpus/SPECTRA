@@ -1,4 +1,3 @@
-import io
 import sys
 import socket
 import argparse
@@ -15,13 +14,13 @@ def _configure_stdio():
     """Keep model output printable on Windows, console or redirect.
 
     A piped stdout inherits the locale codec (cp1252), which cannot encode most model
-    output, so a finished generation must not die on the print. UTF-8 is the right
-    codec for a pipe, and for the console stream of PEP 528, whose bytes go through
-    WriteConsoleW and render whatever the code page holds. A byte stream that reaches
-    the console through the file API instead is decoded with the console code page,
-    so it keeps that codec and only the error handler is relaxed -- forcing UTF-8
-    there sends bytes the console reads at cp1252, which turns every non-ASCII
-    character into mojibake. Where reconfigure refuses, the buffer is wrapped.
+    output, so a finished generation must not die on the print; UTF-8 is the right codec
+    for it. The console stream of PEP 528 takes UTF-8 too, since its bytes go through
+    WriteConsoleW and render whatever the code page holds. Only a byte stream that
+    reaches the console through the file API is read at the console code page instead:
+    it keeps that codec and gets a relaxed error handler, since forcing UTF-8 there is
+    what turned non-ASCII output into mojibake. A stream that refuses reconfigure has
+    no codec this can fix, and is left alone.
     """
     for stream in (sys.stdout, sys.stderr):
         encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
@@ -29,47 +28,12 @@ def _configure_stdio():
         console_bytes = (encoding not in ("", "utf8", "utf8mb4")
                          and getattr(stream, "isatty", lambda: False)())
         try:
-            if console_bytes:
-                stream.reconfigure(errors="replace")
-            else:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            continue
+            # encoding=None keeps that stream's codec; errors="replace" keeps bytes it
+            # cannot represent from raising partway through a generation.
+            stream.reconfigure(encoding=None if console_bytes else "utf-8",
+                               errors="replace")
         except (AttributeError, OSError, ValueError):
             pass
-        if getattr(stream, "buffer", None) is None or not hasattr(stream, "detach"):
-            continue
-        try:
-            # detach first: the replaced wrapper would otherwise close the buffer it now
-            # shares with the new one as soon as it is collected.
-            buffer = stream.detach()
-            wrapped = io.TextIOWrapper(buffer, encoding="utf-8", errors="replace",
-                                       line_buffering=True, write_through=True)
-        except (AttributeError, OSError, ValueError):
-            continue
-        if stream is sys.stdout:
-            sys.stdout = wrapped
-        elif stream is sys.stderr:
-            sys.stderr = wrapped
-
-def _console_text(text: str) -> str:
-    """Return text that the current stdout codec is guaranteed to accept.
-
-    Byte-level token decoding can leave lone surrogates behind, and a
-    redirected Windows console is cp1252, so a plain write still raises
-    UnicodeEncodeError even after _configure_stdio(). Such characters are
-    written as replacement characters instead of ending the run.
-    """
-    encoding = getattr(sys.stdout, "encoding", None) or "ascii"
-    try:
-        text.encode(encoding)
-        return text
-    except UnicodeEncodeError:
-        return text.encode(encoding, "replace").decode(encoding, "replace")
-
-def _emit(text: str = "", end: str = "\n"):
-    """Write user- or model-facing text to stdout without ever raising on it."""
-    sys.stdout.write(_console_text(text) + end)
-    sys.stdout.flush()
 
 def find_available_port(default_port: int = 7860, max_tries: int = 20) -> int:
     for p in range(default_port, default_port + max_tries):
@@ -224,10 +188,10 @@ def main():
     elif args.command == "run":
         engine = Spectra.serve(args.model, trust_remote_code=getattr(args, "trust_remote_code", False))
 
-        _emit(f"\n[Prompt]: {args.prompt}")
-        _emit("\n" + "=" * 80)
-        _emit("SPECTRA GENERATED RESPONSE:")
-        _emit("=" * 80)
+        print(f"\n[Prompt]: {args.prompt}")
+        print("\n" + "=" * 80)
+        print("SPECTRA GENERATED RESPONSE:")
+        print("=" * 80)
 
         # Stream as tokens are produced: prefill and the first decode step take
         # seconds on CPU, and a silent terminal is indistinguishable from a hang.
@@ -238,13 +202,13 @@ def main():
             prompt_tokens = chunk.get("prompt_tokens", prompt_tokens)
             text = chunk.get("token")
             if text:
-                _emit(text, end="")
+                print(text, end="", flush=True)
             last = chunk
 
         # A first-token EOS returns before the stream's telemetry chunk, so the
         # last chunk received is the only reliable source for these numbers.
-        _emit("\n" + "=" * 80)
-        _emit(
+        print("\n" + "=" * 80)
+        print(
             f"Prompt: {prompt_tokens} tokens | Generated: {last.get('generated_count', 0)} tokens | "
             f"Decode Speed: {last.get('final_decode_tok_per_sec', 0.0):.2f} tok/s "
             f"({last.get('step_latency_ms', 0.0):.2f} ms/tok) | "
