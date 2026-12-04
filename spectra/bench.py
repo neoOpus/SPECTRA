@@ -40,6 +40,7 @@ from collections import namedtuple
 from statistics import median
 
 import torch
+import torch.nn.functional as F
 
 try:
     import psutil
@@ -421,21 +422,25 @@ def report_ops(prof, steps, window_s, baseline_ms, window_stats=None, python_buc
         print(f"  {group:<12} {op[:32]:<32} {per:>8.2f} {per / group_per * 100:>8.1f}%")
 
 
-def projection_floor(engine):
+def _mib(mods, dense):
+    """MiB the given modules' resident copies hold."""
+    return sum(dense[id(m)].numel() * dense[id(m)].element_size() for m in mods) / 1024 ** 2
+
+
+def projection_floor(engine, rounds=11):
     """Time the same GEMVs a decode step runs, with and without module glue.
 
     Profiler-free, so the numbers are comparable with the benchmark's own
     ms/token: the difference between the two rows is what SpectraFusedLinear's
-    cache lookup, outlier add and dtype casts cost per call.
+    cache lookup, outlier add and dtype casts cost per call. Rounds are
+    interleaved, reported as minimum and median, and the whole pass is timed in
+    the same rotation so every row has a control beside it.
     """
-    import torch.nn.functional as F
-
-    all_mods = [m for m in engine.model.modules() if isinstance(m, E.SpectraFusedLinear)]
+    all_mods, dense = _floor_inputs(engine)
     if not all_mods:
         return
     # A streamed weight has no dense copy to time against, so it cannot join the
     # GEMV floor; F.linear would be handed None otherwise.
-    dense = {id(m): kt._dense_weight(m.packed_weight, m.scales, m.zeros) for m in all_mods}
     mods = [m for m in all_mods if dense[id(m)] is not None]
     streamed = len(all_mods) - len(mods)
     if not mods:
@@ -444,50 +449,138 @@ def projection_floor(engine):
         return
     x = torch.zeros(1, max(m.in_features for m in mods), dtype=torch.float32)
 
-    def best_of(fn, passes=3):
-        times = []
-        for _ in range(passes):
-            start = time.perf_counter()
-            for m in mods:
-                fn(m)
-            times.append(time.perf_counter() - start)
-        return min(times)
-
     def gemv(m):
         # A weight cached in half precision fits the budget but needs a matching
         # activation dtype; the module does the same cast.
-        d = dense[id(m)]
-        return F.linear(x[:, :m.in_features].to(d.dtype), d)
+        copy = dense[id(m)]
+        return F.linear(x[:, :m.in_features].to(copy.dtype), copy)
 
-    straight = best_of(gemv)
-    through = best_of(lambda m: m.forward(x[:, :m.in_features]))
-    weight_mb = sum(d.numel() * d.element_size() for d in dense.values() if d is not None) / 1024 ** 2
-    print(f"\n[ops] {len(all_mods)} projections per step (best of 3, unprofiled, "
-          f"{streamed} streamed, {weight_mb:.0f} MiB dense)")
-    print(f"  {'F.linear on cached dense weights':<36} {straight * 1000:>8.1f} ms"
-          f"  {weight_mb / 1024 / straight:>5.1f} GiB/s")
-    print(f"  {'SpectraFusedLinear.forward (glue)':<36} {through * 1000:>8.1f} ms"
-          f"  {(through - straight) / len(mods) * 1e6:>5.0f} us/call glue")
+    def timed(fn):
+        start = time.perf_counter()
+        fn()
+        return time.perf_counter() - start
 
     shapes = {}
     for m in mods:
         shapes.setdefault((m.in_features, m.out_features), []).append(m)
-    print("\n[ops] same GEMVs by shape (best of 3)")
-    print(f"  {'in x out':<14} {'calls':>5} {'ms':>8} {'MiB read':>9} {'GiB/s':>7}")
-    table = []
-    for shape, group in shapes.items():
-        times = []
-        for _ in range(3):
-            start = time.perf_counter()
-            for m in group:
-                gemv(m)
-            times.append(time.perf_counter() - start)
-        ms = min(times) * 1000
-        mib = sum(dense[id(m)].numel() * dense[id(m)].element_size() for m in group) / 1024 ** 2
-        table.append((ms, shape, len(group), mib))
-    for ms, shape, n, mib in sorted(table, reverse=True):
-        print(f"  {shape[0]} x {shape[1]:<9} {n:>5} {ms:>8.1f} {mib:>9.0f} "
-              f"{mib / 1024 / (ms / 1000):>7.1f}")
+    groups = sorted(shapes.items(),
+                    key=lambda kv: -sum(m.out_features * m.in_features for m in kv[1]))
+    weight_mb = _mib(mods, dense)
+
+    # Every variant is timed in the same rotation, the whole pass first, so host drift
+    # lands on all of them and the pass is a control for each row: a shape read alone on
+    # a cold page once reported 74 ms where it settles at 27. One warmup rotation fills
+    # the thread pool and touches every page before anything is recorded; the reported
+    # minimum says how clean a round can be, the median what an ordinary one costs.
+    plan = [("F.linear on cached dense weights", lambda: [gemv(m) for m in mods],
+             len(mods), weight_mb),
+            ("SpectraFusedLinear.forward (glue)",
+             lambda: [m.forward(x[:, :m.in_features]) for m in mods], len(mods), weight_mb)]
+    plan += [(f"{shape[0]} x {shape[1]}", lambda g=group: [gemv(m) for m in g],
+              len(group), _mib(group, dense)) for shape, group in groups]
+    for _, fn, _, _ in plan:
+        timed(fn)
+    samples = [[] for _ in plan]
+    for _ in range(rounds):
+        for slot, (_, fn, _, _) in enumerate(plan):
+            samples[slot].append(timed(fn))
+    measured = [(min(values) * 1000, median(values) * 1000) for values in samples]
+    (flat_min, flat_med), (glue_min, glue_med) = measured[0], measured[1]
+
+    print(f"\n[ops] {len(all_mods)} projections per step ({rounds} interleaved rounds after "
+          f"a warmup pass, unprofiled, {streamed} streamed, {weight_mb:.0f} MiB dense)")
+    print(f"  {'variant':<34} {'calls':>5} {'MiB':>6} {'min ms':>8} {'med ms':>8} {'GiB/s':>7}")
+    for slot in (0, 1):
+        label, _, calls, mib = plan[slot]
+        lo, mid = measured[slot]
+        print(f"  {label:<34} {calls:>5} {mib:>6.0f} {lo:>8.1f} {mid:>8.1f} "
+              f"{mib / 1024 / (mid / 1000):>7.1f}")
+    print(f"  {'  glue per call':<34} {'':>5} {'':>6} "
+          f"{(glue_min - flat_min) / len(mods) * 1000:>8.0f} "
+          f"{(glue_med - flat_med) / len(mods) * 1000:>8.0f}  us")
+
+    print(f"\n[ops] same GEMVs by shape, timed in the same rotation ({rounds} rounds, "
+          f"whole pass {flat_med:.1f} ms median)")
+    print(f"  {'in x out':<14} {'calls':>5} {'MiB':>6} {'min ms':>8} {'med ms':>8} {'GiB/s':>7}")
+    for slot in sorted(range(2, len(plan)), key=lambda i: -measured[i][1]):
+        label, _, calls, mib = plan[slot]
+        lo, mid = measured[slot]
+        print(f"  {label:<14} {calls:>5} {mib:>6.0f} {lo:>8.1f} {mid:>8.1f} "
+              f"{mib / 1024 / (mid / 1000):>7.1f}")
+
+
+# ---------------------------------------------------------------------------
+# the floor under a decode step, and the weight traffic it moves
+# ---------------------------------------------------------------------------
+
+FLOOR_ROUNDS = 5
+
+
+def _floor_inputs(engine):
+    """Every projection, and the resident copy of each (None where it streams)."""
+    mods = [m for m in engine.model.modules() if isinstance(m, E.SpectraFusedLinear)]
+    dense = {id(m): kt._dense_weight(m.packed_weight, m.scales, m.zeros) for m in mods}
+    return mods, dense
+
+
+def weight_traffic(engine):
+    """MiB a decode step reads: the resident copies plus whatever still streams."""
+    mods, dense = _floor_inputs(engine)
+    cached = streamed = 0
+    for m in mods:
+        copy = dense[id(m)]
+        if copy is None:
+            streamed += (m.packed_weight.numel() * m.packed_weight.element_size()
+                         + m.scales.numel() * m.scales.element_size()
+                         + m.zeros.numel() * m.zeros.element_size())
+        else:
+            cached += copy.numel() * copy.element_size()
+    return cached / 1024 ** 2, streamed / 1024 ** 2
+
+
+def cache_floor(engine, rounds=FLOOR_ROUNDS):
+    """One pass of the same GEMVs over the resident copies, unprofiled.
+
+    The floor a decode step cannot beat: identical matrices and bytes, no glue. Printed
+    beside every decode number so a slow build can be told from a slow host, which is
+    the distinction this benchmark kept failing to make.
+    """
+    mods, dense = _floor_inputs(engine)
+    resident = [m for m in mods if dense[id(m)] is not None]
+    if not resident:
+        return None
+    x = torch.zeros(1, max(m.in_features for m in resident), dtype=torch.float32)
+
+    def timed():
+        start = time.perf_counter()
+        for m in resident:
+            copy = dense[id(m)]
+            F.linear(x[:, :m.in_features].to(copy.dtype), copy)
+        return time.perf_counter() - start
+
+    timed()  # fill the thread pool and touch every page before anything is recorded
+    samples = [timed() for _ in range(rounds)]
+    mib = _mib(resident, dense)
+    return {"mib": mib, "min_ms": min(samples) * 1000,
+            "ms": median(samples) * 1000, "rounds": len(samples)}
+
+
+def report_floor(engine, ms_per_token):
+    """Print achieved weight throughput and the floor under it, with the traffic measured."""
+    cached, streamed = weight_traffic(engine)
+    floor = cache_floor(engine)
+    moved = cached + streamed
+    print(f"\n[bench] weights per token: {cached:.0f} MiB resident + {streamed:.0f} MiB streamed"
+          f" = {moved:.0f} MiB at {moved / 1024 / (ms_per_token / 1000):.1f} GiB/s")
+    if floor is None:
+        print("[bench] nothing resident at this budget, so there is no floor to compare against")
+        return None
+    print(f"[bench] floor, the same GEMVs with no glue: {floor['ms']:.1f} ms median, "
+          f"{floor['min_ms']:.1f} ms min over {floor['rounds']} rounds "
+          f"= {floor['mib'] / 1024 / (floor['ms'] / 1000):.1f} GiB/s; "
+          f"{(ms_per_token - floor['ms']) / ms_per_token * 100:.0f}% of the step is above "
+          f"it (glue, attention, sampling and any streamed weight)")
+    return dict(floor, cached_mib=cached, streamed_mib=streamed)
 
 
 # ---------------------------------------------------------------------------
@@ -801,6 +894,87 @@ def legacy_sample_token(logits, temperature=1.0, top_p=0.95, top_k=50):
     return torch.multinomial(probs, num_samples=1)
 
 
+AB_KEYS = ("cache_mb", "dense")
+AB_DTYPES = {"fp16": torch.float16, "fp32": torch.float32}
+
+
+def parse_config(spec):
+    """`cache_mb=960` and `dense=fp16`: the knobs that change what a step reads."""
+    config = {}
+    for part in spec.replace(",", " ").split():
+        key, _, value = part.partition("=")
+        key, value = key.strip(), value.strip()
+        if key not in AB_KEYS:
+            raise SystemExit(f"--ab: unknown key {key!r}; keys are {', '.join(AB_KEYS)}")
+        if key == "dense" and value not in AB_DTYPES:
+            raise SystemExit(f"--ab: dense must be one of {', '.join(AB_DTYPES)}")
+        config[key] = value
+    return config
+
+
+def apply_config(config):
+    """Switch configuration and drop everything that was built under the old one."""
+    if "cache_mb" in config:
+        os.environ["SPECTRA_DENSE_CACHE_MB"] = config["cache_mb"]
+        kt._CACHE_LIMIT = None
+        kt._CACHE_SOURCE = None
+    if "dense" in config:
+        kt._DENSE_DTYPE = AB_DTYPES[config["dense"]]
+    kt._CACHE.clear()
+    kt._CACHE_BYTES = 0
+    kt._MERGED.clear()
+    kt._CONVERTED.clear()
+
+
+def config_ab(engine, specs, rounds, tokens, warmup, prompt):
+    """Alternate two configurations round by round, inside one process.
+
+    A switch rebuilds the resident copies, so each round costs a build per arm: that is
+    the price of putting both configurations on one host in one session. The order
+    reverses every round, so neither arm always gets the colder half of it, and the
+    per-round ratio is the number to read -- a difference of two medians taken minutes
+    apart is exactly what this benchmark could not separate from drift.
+    """
+    configs = [parse_config(spec) for spec in specs]
+    labels = [" ".join(f"{k}={v}" for k, v in config.items()) or "default" for config in configs]
+    if len(labels) != 2 or labels[0] == labels[1]:
+        raise SystemExit("--ab needs two configurations that differ, e.g. "
+                         "--ab cache_mb=1400 --ab cache_mb=1")
+    samples = {label: [] for label in labels}
+    moved = {}
+    print(f"\n[ab] {len(configs)} configurations, {rounds} interleaved rounds of {tokens} tokens "
+          f"(each switch rebuilds the copies)")
+    for rnd in range(rounds):
+        order = list(zip(labels, configs))
+        if rnd % 2:
+            order.reverse()
+        for label, config in order:
+            apply_config(config)
+            consume(engine, prompt, warmup)
+            resident_mib, streamed_mib = weight_traffic(engine)
+            moved[label] = resident_mib + streamed_mib
+            run = consume(engine, prompt, tokens)
+            step_count = max(1, run.last.get("generated_count", tokens) - 1)
+            samples[label].append((run.wall - run.first_at) / step_count * 1000)
+
+    print(f"  {'configuration':<24} {'ms/token':>9} {'min':>7} {'spread':>7} {'MiB':>6} {'GiB/s':>7}")
+    for label in labels:
+        values = samples[label]
+        print(f"  {label:<24} {median(values):>9.1f} {min(values):>7.1f} "
+              f"{max(values) - min(values):>7.1f} {moved[label]:>6.0f} "
+              f"{moved[label] / 1024 / (median(values) / 1000):>7.1f}")
+
+    ratios = [second / first for first, second in zip(samples[labels[0]], samples[labels[1]])]
+    signal = abs(median(ratios) - 1) * 100
+    spread = (max(ratios) - min(ratios)) * 100
+    print(f"  {labels[1]} / {labels[0]} per round: "
+          + " ".join(f"{ratio:.2f}x" for ratio in ratios)
+          + f" -- median {median(ratios):.2f}x, rounds spread {spread:.1f}%")
+    print(f"  the gap is {signal:.1f}% against a {spread:.1f}% round-to-round spread: "
+          + ("readable" if signal > spread else "not separable from drift"))
+    return samples
+
+
 def sampling_ab(engine, rounds=3, prompt_tokens=128):
     """Alternate the two samplers round by round, on one real logits row.
 
@@ -836,6 +1010,40 @@ def sampling_ab(engine, rounds=3, prompt_tokens=128):
     print(f"  top-k / full-vocab per round: {' '.join(f'{r:.2f}x' for r in ratios)}"
           f" -- median {median(ratios):.2f}x, {saved:.1f} ms/call saved")
     return times
+
+
+REGRESSION_PERCENT = 3.0
+
+
+def compare_ledger(path, records):
+    """Print this run beside the previous one, flagging anything past the threshold.
+
+    The flag is a hint, not a verdict: this host drifts 8-45% between runs minutes
+    apart, so only an interleaved --ab separates a change from the host.
+    """
+    try:
+        with open(path, encoding="utf-8") as fp:
+            loaded = json.load(fp)
+    except (OSError, ValueError):
+        return
+    runs = loaded.get("runs") if isinstance(loaded, dict) else None
+    if not (isinstance(runs, list) and runs):
+        return
+    previous = runs[-1]
+    earlier = {(record.get("mode"), record.get("variant")): record
+               for record in previous.get("records", []) if isinstance(record, dict)}
+    print(f"\n[ledger] against the previous run ({previous.get('when', 'unknown')})")
+    for record in records:
+        was = earlier.get((record.get("mode"), record.get("variant")))
+        if not was:
+            continue
+        for key in ("ms_per_token", "floor_ms", "first_token_ms"):
+            if key in record and key in was and was[key]:
+                change = (record[key] - was[key]) / was[key] * 100
+                flag = "  REGRESSION" if change > REGRESSION_PERCENT else ""
+                print(f"  {record['mode']:<10} {key:<15} {was[key]:>9.1f} -> {record[key]:>9.1f}"
+                      f" ({change:+.1f}%){flag}")
+    print(f"  slower by more than {REGRESSION_PERCENT:.0f}% is flagged as a regression")
 
 
 def write_ledger(path, model, records):
@@ -889,6 +1097,9 @@ def main():
                     help="run the generation N times and report medians")
     ap.add_argument("--interleave", choices=("none", "sampling"), default="none",
                     help="alternate two variants round by round so drift hits both")
+    ap.add_argument("--ab", action="append", metavar="KEY=VALUE",
+                    help="a configuration to alternate against the other one (give it twice), "
+                         "keys: cache_mb=960, dense=fp16")
     ap.add_argument("--json", metavar="PATH",
                     help="append this run's numbers and machine load to a ledger file")
     ap.add_argument("--context", action="store_true",
@@ -944,7 +1155,8 @@ def main():
             print(f"\n[bench] prefill+first token {first_tokens[0]:.0f} ms")
         stats = median_stats(snapshots) if len(snapshots) > 1 else STATS
         report(steps, baseline_ms / 1000 * steps, sampling, stats)
-        records.append({
+        floor = report_floor(engine, baseline_ms)
+        record = {
             "mode": "decode", "variant": "engine default",
             "repeats": len(runs), "steps": steps,
             "ms_per_token": round(baseline_ms, 2),
@@ -953,7 +1165,16 @@ def main():
             "components_ms_per_token": {name: round(entry[0] / steps * 1000, 3)
                                         for name, entry in stats.items()},
             "load": load,
-        })
+        }
+        if floor is not None:
+            moved = floor["cached_mib"] + floor["streamed_mib"]
+            record.update({
+                "floor_ms": round(floor["ms"], 1),
+                "floor_min_ms": round(floor["min_ms"], 1),
+                "weight_mib": round(moved, 1),
+                "weight_gibs": round(moved / 1024 / (baseline_ms / 1000), 2),
+            })
+        records.append(record)
 
         ops_run = None
         py_buckets = None
@@ -992,8 +1213,17 @@ def main():
                             "ms_per_call": round(median(samples), 3),
                             "rounds_ms": [round(value, 3) for value in samples],
                             "load": ab_load})
+    if args.ab:
+        ab_times = config_ab(engine, args.ab, rounds=max(2, args.repeat), tokens=args.tokens,
+                             warmup=args.warmup, prompt=args.prompt)
+        for label, values in ab_times.items():
+            records.append({"mode": "ab", "variant": label,
+                            "ms_per_token": round(median(values), 2),
+                            "rounds_ms": [round(value, 2) for value in values],
+                            "load": machine_load()})
     scaling(engine.tokenizer)
     if args.json:
+        compare_ledger(args.json, records)
         write_ledger(args.json, args.model, records)
 
     if profiler:

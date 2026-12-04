@@ -14,16 +14,25 @@ from spectra.orchestrator import Spectra
 def _configure_stdio():
     """Keep model output printable on Windows, console or redirect.
 
-    A piped stdout inherits the locale codec (cp1252), and a console stream reports
-    the console code page; neither can encode most model output, so a finished
-    generation must not die on the print. A console stream also refuses reconfigure,
-    so when that fails its buffer is wrapped in UTF-8 instead: those bytes go to
-    WriteConsoleW, which renders what the code page allows and substitutes the rest
-    rather than raising.
+    A piped stdout inherits the locale codec (cp1252), which cannot encode most model
+    output, so a finished generation must not die on the print. UTF-8 is the right
+    codec for a pipe, and for the console stream of PEP 528, whose bytes go through
+    WriteConsoleW and render whatever the code page holds. A byte stream that reaches
+    the console through the file API instead is decoded with the console code page,
+    so it keeps that codec and only the error handler is relaxed -- forcing UTF-8
+    there sends bytes the console reads at cp1252, which turns every non-ASCII
+    character into mojibake. Where reconfigure refuses, the buffer is wrapped.
     """
     for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        # The one case where the console, not the stream, decides what the bytes mean.
+        console_bytes = (encoding not in ("", "utf8", "utf8mb4")
+                         and getattr(stream, "isatty", lambda: False)())
         try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            if console_bytes:
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
             continue
         except (AttributeError, OSError, ValueError):
             pass
