@@ -87,7 +87,6 @@ class CacheCase(unittest.TestCase):
         kt._CACHE_SOURCE = None
         kt._PACKED_BYTES = None
         kt._WORKING_SET_BYTES = None
-        kt._HEAD_PACKED = None
 
     def use_cache_mb(self, mb):
         """Budget the cache at `mb` megabytes, as the env override does."""
@@ -184,27 +183,12 @@ class TestDenseCache(CacheCase):
         )
         torch.testing.assert_close(streamed_gemv, expected_gemv, **REFERENCE_TOL)
 
-    def test_a_weight_over_the_quarter_cap_is_streamed_while_the_set_does_not_fit(self):
-        # 1 MiB budget: one entry may claim at most 256 KiB of the cache and no single
-        # weight more than half of what is free. A 1200-row weight is a 600 KiB half
-        # copy, over both, so it is streamed: it would evict a layer that is needed again
-        # on the very next token.
-        for label, working_set in (("unknown", None), ("counted as zero", 0),
-                                   ("above the budget", 2 * 1024 ** 2)):
-            with self.subTest(working_set=label):
-                self.use_cache_mb(1)
-                if working_set is not None:
-                    kt.set_dense_working_set(working_set)
-                self.assertIsNone(kt._dense_weight(*_quantize(1200, 256)))
-                self.assert_cached_bytes(0)
-
-    def test_a_weight_over_the_quarter_cap_is_cached_when_the_whole_set_fits(self):
-        # A head past the quarter cap is only streamed because caching it would evict a
-        # layer that the next token needs. When the whole set fits nothing is evicted, so
-        # a 600 KiB copy over the 256 KiB cap and a 200 KiB layer must both cache.
+    def test_a_fitting_set_caches_every_weight_however_large(self):
+        # 800 KiB of weights in a 1 MiB budget: 600 KiB is most of the cache, and nothing
+        # is evicted, so the size of one entry is not a reason to stream it.
         self.use_cache_mb(1)
-        head = _quantize(600, 256)  # 600 KiB, past the 256 KiB quarter cap
-        layer = _quantize(200, 256)  # 200 KiB
+        head = _quantize(600, 256)
+        layer = _quantize(200, 256)
         kt.set_dense_working_set((600 + 200) * 256 * 4)
 
         self.assertIsNotNone(kt._dense_weight(*head), "a fitting whole set must cache the head")
@@ -242,21 +226,6 @@ class TestDenseCache(CacheCase):
         for _ in range(count):
             self.assertIsNotNone(kt._dense_weight(*_quantize(rows, 256)))
 
-    def test_a_weight_inside_the_entry_cap_is_cached_in_half_precision(self):
-        # 2 MiB budget, 512 KiB entry cap. Four layers hold 1.6 MiB in fp32, and an 800 KiB
-        # fp32 copy is past the cap while its 400 KiB half copy is inside both the cap and
-        # what is left, so it lands in half precision rather than streaming: streaming would
-        # re-expand the packed weight on every token.
-        self.use_cache_mb(2)
-        kt.set_dense_working_set(4 * 1024 ** 2)  # above the budget, so the cap applies
-        self._fill_with_layer_weights(4)  # four 400 KiB copies: 1.6 MiB held
-
-        dense = kt._dense_weight(*_quantize(800, 256))
-
-        self.assertIsNotNone(dense)
-        self.assertIs(dense.dtype, torch.float16)
-        self.assert_cached_bytes(4 * (400 * 256 * 4) + (800 * 256 * 2))
-
     def test_a_half_precision_copy_projects_like_the_streamed_weight(self):
         rows, cols = 800, 256
         packed, scales, zeros = _quantize(rows, cols, zero=8)
@@ -276,23 +245,11 @@ class TestDenseCache(CacheCase):
         torch.testing.assert_close(cached, expected, **REFERENCE_TOL)
         torch.testing.assert_close(cached, streamed, **SAME_PATH_TOL)
 
-    def test_a_weight_over_half_the_budget_streams_even_with_room_to_spare(self):
-        # 1 MiB budget, empty cache, a 600 KiB weight: it would fit the room free, but a
-        # copy over half the budget leaves too little for the weights the next token reads,
-        # so the cap streams it in either dtype rather than letting one matrix take most
-        # of the cache.
-        self.use_cache_mb(1)
-        self.assertIsNone(kt._WORKING_SET_BYTES)
-
-        self.assertIsNone(kt._dense_weight(*_quantize(600, 256)))
-        self.assert_cached_bytes(0)
-
-    def test_a_weight_over_the_cap_is_cached_when_it_fits_the_free_budget(self):
+    def test_a_weight_under_the_whole_budget_is_cached_without_a_footprint(self):
         # The reported run, scaled down: a 519 MiB vocabulary head inside a 2070 MiB
-        # budget whose footprint the loader never recorded, so the cap still applied and
-        # the head streamed for ~650 ms a token. Here an empty 2 MiB cache and a 600 KiB
-        # weight: over the 512 KiB cap, but it fits what is free, evicting nothing, so it
-        # is kept at the preferred dtype rather than downgraded or streamed.
+        # budget whose footprint the loader never recorded, so a cap streamed it for
+        # ~650 ms a token. Here an empty 2 MiB cache and a 600 KiB weight: most of the
+        # budget, but nothing is evicted to hold it, so it is kept as it is.
         self.use_cache_mb(2)
         self.assertIsNone(kt._WORKING_SET_BYTES)
 
@@ -329,40 +286,38 @@ class TestDenseCache(CacheCase):
         self.assertIs(dense.dtype, torch.float32)
         self.assert_cached_bytes(400 * 256 * 4)
 
-        # When the preferred copy would have to evict what is already resident, half
-        # precision is the fallback: 512 rows are 512 KiB in fp32 (past the 256 KiB entry
-        # cap of a 1 MiB budget) but a 256 KiB half copy, which fits what is free.
+        # With no footprint recorded, a copy larger than the whole budget falls back to
+        # half precision: 1200 rows are 1.2 MiB in fp32 but a 600 KiB half copy, inside
+        # the 1 MiB budget. At twice that size even the half copy cannot fit.
+        for rows, wanted in ((1200, torch.float16), (2400, None)):
+            with self.subTest(rows=rows):
+                self.use_cache_mb(1)
+                dense = kt._dense_weight(*_quantize(rows, 256))
+                if wanted is None:
+                    self.assertIsNone(dense)
+                    self.assert_cached_bytes(0)
+                else:
+                    self.assertIs(dense.dtype, wanted)
+                    self.assert_cached_bytes(rows * 256 * 2)
+
+    def test_a_set_too_large_for_the_cache_fills_the_budget_from_the_front(self):
+        # 1 MiB budget, 3.2 MiB of weights: neither dtype holds the set, so the budget goes
+        # to the weights the pass reaches first and the rest streams, unbuilt. Measured at
+        # 768 MiB: 370 ms a pass that way against 812 for keeping the head alone.
         self.use_cache_mb(1)
-        kt.set_dense_working_set(3 * 1024 ** 2)
-        self._fill_with_layer_weights(3, rows=256)  # three 256 KiB copies: 768 KiB held
+        layers = [_quantize(256, 256) for _ in range(8)]   # 128 KiB each at half
+        head = _quantize(1200, 256)                        # 600 KiB at half
+        kt.set_dense_working_set(8 * 256 * 256 * 4 + 1200 * 256 * 4)
 
-        dense = kt._dense_weight(*_quantize(512, 256))
+        pinned = [kt._dense_weight(*layer) for layer in layers]
+        self.assertTrue(all(d is not None and d.dtype is torch.float16 for d in pinned),
+                        "the fill keeps the weights it has room for, at half precision")
+        self.assertIsNone(kt._dense_weight(*head), "whatever does not fit streams")
+        self.assert_cached_bytes(8 * 256 * 256 * 2)
 
-        self.assertIs(dense.dtype, torch.float16)
-        self.assert_cached_bytes(512 * 256 * 2 + 3 * 256 * 256 * 4)
-
-    def test_a_budget_below_the_layer_set_keeps_only_the_head(self):
-        # The measured cliff: 1 MiB budget, 2 MiB of layers and a 400 KiB head. Every
-        # layer weight would be evicted before the next pass read it, so none is cached
-        # and nothing is rebuilt twice; the head, read once per token, stays resident.
-        self.use_cache_mb(1)
-        layers = [_quantize(256, 256) for _ in range(8)]
-        head = _quantize(400, 256)
-        layer_bytes = 8 * 256 * 256 * 4
-        head_bytes = 400 * 256 * 4
-        kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
-
-        self.assertIsNone(kt._dense_weight(*layers[0]), "no layer weight may be kept")
-        first_head = kt._dense_weight(*head)
-        self.assertIs(first_head.dtype, torch.float32, "the head fits the budget as it is")
-        self.assert_cached_bytes(head_bytes)
-        self.assertEqual(len(kt._CACHE), 1, "the head must be the only entry")
-
-        for _ in range(2):
-            for layer in layers:
-                self.assertIsNone(kt._dense_weight(*layer))
-            self.assertIs(kt._dense_weight(*head), first_head, "the head must stay cached")
-            self.assert_cached_bytes(head_bytes)
+        again = [kt._dense_weight(*layer) for layer in layers]
+        self.assertTrue(all(a is d for a, d in zip(again, pinned)),
+                        "the next pass must read the same copies, not rebuild them")
 
     def test_a_budget_that_holds_the_layer_set_still_caches_them(self):
         # Same weights, twice the budget: the layers fit, so nothing is streamed and the
@@ -372,72 +327,88 @@ class TestDenseCache(CacheCase):
         head = _quantize(400, 256)
         layer_bytes = 6 * 256 * 256 * 4
         head_bytes = 400 * 256 * 4
-        kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
+        kt.set_dense_working_set(layer_bytes + head_bytes)
 
         self.assertTrue(all(kt._dense_weight(*layer) is not None for layer in layers))
         self.assertIsNotNone(kt._dense_weight(*head))
         self.assert_cached_bytes(layer_bytes + head_bytes)
 
-    def test_a_budget_that_fits_the_layers_but_not_the_head_keeps_the_head(self):
-        # The zone just under the working set: the layers fit in 2 MiB on their own, but
-        # not alongside the head, so keeping both evicts the head every step and rebuilds
-        # it with the rest. Measured at 1.6 GiB: 2458 ms/token that way against 1410 with
-        # the layers streamed, so the head -- the one weight every token reads -- stays.
+    def test_a_budget_under_the_set_keeps_all_of_it_at_half_precision(self):
+        # The zone this policy exists for: 2.9 MiB of weights in a 2 MiB budget. The whole
+        # set fits at half the bytes, so every weight stays resident in fp16 instead of
+        # the head staying alone while every layer streams and is unpacked each token.
         self.use_cache_mb(2)
         layers = [_quantize(256, 256) for _ in range(8)]
         head = _quantize(900, 256)
         layer_bytes = 8 * 256 * 256 * 4
         head_bytes = 900 * 256 * 4
-        kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
-        self.assertLessEqual(layer_bytes, 2 * 1024 ** 2, "the layers alone must fit")
-        self.assertGreater(layer_bytes + head_bytes, 2 * 1024 ** 2, "both must not")
+        kt.set_dense_working_set(layer_bytes + head_bytes)
+        self.assertGreater(layer_bytes + head_bytes, 2 * 1024 ** 2,
+                           "the whole set must not fit as it stands")
+        self.assertLessEqual(layer_bytes + head_bytes, 4 * 1024 ** 2,
+                            "but it must fit at half the bytes")
 
         for layer in layers:
-            self.assertIsNone(kt._dense_weight(*layer), "a layer that would evict the head streams")
-        self.assertIsNotNone(kt._dense_weight(*head))
-        self.assert_cached_bytes(head_bytes)
+            self.assertIs(kt._dense_weight(*layer).dtype, torch.float16,
+                          "a set that only fits at half is kept whole")
+        self.assertIs(kt._dense_weight(*head).dtype, torch.float16)
+        self.assert_cached_bytes((layer_bytes + head_bytes) // 2)
 
-    def test_the_head_stays_resident_when_only_it_fits_the_budget(self):
-        # Below the layer set, the head is the one matrix every token reads: half a
-        # megabyte of copy beats re-expanding 151936 rows a token.
+    def test_a_budget_just_under_the_set_still_keeps_all_of_it(self):
+        # The reported cliff: a budget one MiB under the footprint of the weights a pass
+        # reads. Nothing may be left to stream when the whole set fits at half the bytes,
+        # or the next pass finds its own weights evicted and re-expands every one.
+        for extra_rows, label in ((64, "just over the budget"), (512, "half again")):
+            with self.subTest(label):
+                self.use_cache_mb(1)
+                layers = [_quantize(100, 256) for _ in range(4)]  # 400 KiB together
+                head = _quantize(700 + extra_rows, 256)
+                total = (4 * 100 + 700 + extra_rows) * 256 * 4
+                kt.set_dense_working_set(total)
+                self.assertGreater(total, 1024 ** 2, "past the budget as it stands")
+                self.assertLessEqual(total, 2 * 1024 ** 2, "inside it at half the bytes")
+
+                for weight in layers + [head]:
+                    self.assertIs(kt._dense_weight(*weight).dtype, torch.float16)
+                self.assert_cached_bytes(total // 2)
+
+    def test_the_first_weight_of_a_set_too_large_to_hold_takes_the_room(self):
+        # The fill spends the budget in pass order: half a megabyte of copy here beats
+        # re-expanding 1200 rows a token.
         self.use_cache_mb(1)
         head = _quantize(1200, 256)  # 1.2 MiB in fp32, 600 KiB as the half fallback
         head_bytes = 1200 * 256 * 4
-        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4,
-                                 head_packed=head[0])
+        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4)
 
         dense = kt._dense_weight(*head)
 
         self.assertIs(dense.dtype, torch.float16, "over the budget, so half precision it is")
         self.assert_cached_bytes(1200 * 256 * 2)
 
-    def test_a_head_too_large_for_the_budget_is_streamed(self):
+    def test_a_weight_too_large_for_the_budget_streams(self):
         self.use_cache_mb(1)
         head = _quantize(2400, 256)  # 2.4 MiB in fp32 and 1.2 MiB as a half copy
         head_bytes = 2400 * 256 * 4
-        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4,
-                                 head_packed=head[0])
+        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4)
 
         self.assertIsNone(kt._dense_weight(*head))
         self.assert_cached_bytes(0)
 
-    def test_a_tighter_budget_streams_the_layers_it_already_holds(self):
-        # A second load in this process can re-describe the footprint; when that puts the
-        # budget below the set, a layer entry from the wider policy must not keep its room,
-        # or the head is evicted every step to make it.
+    def test_a_second_footprint_moves_a_cached_copy_to_the_dtype_now_wanted(self):
+        # A second load in this process can re-describe the footprint. A copy built as fp32
+        # under a set that fit must not be served once the set only fits at half the bytes.
         self.use_cache_mb(2)
-        layers = [_quantize(256, 256) for _ in range(4)]
-        head = _quantize(400, 256)
-        layer_bytes = 4 * 256 * 256 * 4
-        head_bytes = 400 * 256 * 4
-        kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
-        self.assertTrue(all(kt._dense_weight(*layer) is not None for layer in layers))
-        self.assertIsNotNone(kt._dense_weight(*head))
+        weight = _quantize(400, 256)
+        kt.set_dense_working_set(400 * 256 * 4)
+        before = kt._dense_weight(*weight)
+        self.assertIs(before.dtype, torch.float32)
 
-        kt.set_dense_working_set(3 * (layer_bytes + head_bytes), head_packed=head[0])
+        kt.set_dense_working_set(3 * 1024 ** 2)
 
-        self.assertIsNone(kt._dense_weight(*layers[0]), "the layer must stream now")
-        self.assert_cached_bytes(3 * 256 * 256 * 4 + head_bytes)
+        after = kt._dense_weight(*weight)
+        self.assertIsNot(after, before)
+        self.assertIs(after.dtype, torch.float16)
+        self.assert_cached_bytes(400 * 256 * 2)
 
     def test_in_place_edit_invalidates_the_cached_copy(self):
         self.use_cache_mb(8)
@@ -491,7 +462,7 @@ class TestDenseCache(CacheCase):
         x = torch.randn(1, cols)
 
         self.use_cache_mb(2)
-        kt.set_dense_working_set(4 * 1024 ** 2)  # above the budget, so the entry cap applies
+        kt.set_dense_working_set(4 * 1024 ** 2)  # above the budget, so the set is kept at half
         self._fill_with_layer_weights(4)  # no room left for this weight's fp32 copy
         y = kt.fused_w4a16_gemv_hdsq(x, packed, scales, zeros,
                                      outlier_idx=idx, outlier_w=outlier_w)

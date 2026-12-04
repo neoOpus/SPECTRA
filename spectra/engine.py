@@ -1200,20 +1200,12 @@ class SpectraUniversalEngine:
                         out_head.weight = inp_embed.weight
 
         # 7b. Tell the CPU dense cache how many bytes of dense weight a pass reads. Without it
-        # the cache only knows its budget, and streams any single matrix larger than a
-        # quarter of it -- the vocabulary head -- even when every weight fits. The head is
-        # named separately so a budget below the working set keeps it and nothing else: a
-        # sequential pass reuses no layer weight there.
+        # the cache can only tell that a matrix is larger than its budget, not that the set
+        # is: a budget just under the set is the worst case it can land in, since the pass is
+        # sequential and an evicting LRU keeps only the tail of it.
         if plan.target_device == 'cpu':
             from spectra.kernels_torch import dense_element_bytes, set_dense_working_set
             dense_elem = dense_element_bytes()
-            # The lookup the rest of the engine uses, so a head named on the backbone (or
-            # 'head' itself, as ChatGLM's output_layer is) is not missed. Only a quantized
-            # head has a packed buffer the cache can recognise it by.
-            _, head_module = get_model_backbone_and_head(model)
-            if not (isinstance(head_module, SpectraFusedLinear)
-                    and head_module.packed_weight is not None):
-                head_module = None
             seen_weights = set()
             working_set = 0
             for module in model.modules():
@@ -1223,15 +1215,8 @@ class SpectraUniversalEngine:
                         continue
                     seen_weights.add(key)
                     working_set += module.out_features * module.in_features * dense_elem
-            head_bytes = 0 if head_module is None else head_module.out_features * head_module.in_features * dense_elem
-            set_dense_working_set(
-                working_set,
-                head_packed=None if head_module is None else head_module.packed_weight,
-            )
-            note = f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB"
-            if head_bytes:
-                note += f" ({head_bytes / (1024 ** 2):.0f} MiB of it the vocabulary head)"
-            print(note)
+            set_dense_working_set(working_set)
+            print(f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB")
 
         # 8. Universal RoPE Initialization across architectures
         for name, mod in model.named_modules():
