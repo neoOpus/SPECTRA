@@ -248,13 +248,13 @@ def _drop(key: int) -> None:
 
 
 def _dequant_rows(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor,
-                  start: int, end: int, dtype: torch.dtype = torch.float16) -> torch.Tensor:
+                  start: int, end: int, dtype: torch.dtype) -> torch.Tensor:
     """Unpack rows [start, end) to `dtype` without materializing the other rows.
 
-    The block is written once, straight from the nibbles: no fp32 staging copy and no
+    The block is written once, straight from the nibbles: no staging copy and no
     full-size temporaries beyond the half-size byte arrays the nibbles come from. The
-    high nibble needs no mask, since `uint8 >> 4` is already 0..15. Half precision is
-    the default because it halves both this write and the read that follows it.
+    high nibble needs no mask, since `uint8 >> 4` is already 0..15. The streamed path
+    asks for half precision, which halves both this write and the read after it.
     """
     rows = end - start
     groups = scales.shape[1]
@@ -405,10 +405,11 @@ def _streamed_project(x: torch.Tensor, packed_w: torch.Tensor, scales: torch.Ten
     rows, groups = scales.shape
     out = torch.empty((x.shape[0], rows), dtype=torch.float32)
     step = _block_rows(groups * GROUP_SIZE, 2, _STREAM_BLOCK_BYTES)
-    half_x = x.to(torch.float16)
+    dtype = torch.float16
+    half_x = x.to(dtype)
     for start in range(0, rows, step):
         end = min(start + step, rows)
-        block = _dequant_rows(packed_w, scales, zeros, start, end)
+        block = _dequant_rows(packed_w, scales, zeros, start, end, dtype=dtype)
         out[:, start:end] = F.linear(half_x, block).float()
     return out
 

@@ -117,18 +117,17 @@ class TestDenseCache(CacheCase):
         torch.testing.assert_close(streamed, cached, **SAME_PATH_TOL)
         torch.testing.assert_close(streamed, expected, **REFERENCE_TOL)
 
-    def test_streamed_blocks_are_unpacked_to_half_precision(self):
+    def test_the_streamed_path_unpacks_its_blocks_to_half_precision(self):
         # The streamed path keeps its blocks in fp16: the unpack writes half the bytes
-        # and the GEMV that consumes the block reads half of them.
-        rows, cols = 48, 128
-        packed, scales, zeros = _quantize(rows, cols, zero=8)
+        # and the GEMV that consumes the block reads half of them. _dequant_rows has no
+        # default dtype, so this checks the dtype the production call site asks for.
+        packed, scales, zeros = _quantize(24, 96, zero=8)
+        with mock.patch.object(kt, "_dequant_rows", wraps=kt._dequant_rows) as spy:
+            kt._streamed_project(torch.randn(1, 96), packed, scales, zeros)
 
-        block = kt._dequant_rows(packed, scales, zeros, 0, 8)
-
-        self.assertIs(block.dtype, torch.float16)
-        self.assertEqual(tuple(block.shape), (8, cols))
-        reference = _dense_reference(packed, scales, zeros)[:8]
-        torch.testing.assert_close(block.float(), reference, **SAME_PATH_TOL)
+        self.assertTrue(spy.called, "the streamed path must unpack at least one block")
+        for call in spy.call_args_list:
+            self.assertIs(call.kwargs["dtype"], torch.float16)
 
     def test_the_fp32_build_is_exact(self):
         # Every other comparison in this class allows half-precision slack; this pins the
