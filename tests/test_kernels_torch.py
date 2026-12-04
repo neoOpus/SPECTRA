@@ -16,15 +16,16 @@ import torch
 import spectra.kernels_torch as kt
 
 RESERVE = kt._WORKING_RESERVE_BYTES
-# A cached copy and the streamed blocks hold the same half-precision values in the same
-# accumulation order, so those two agree bit for bit -- zero difference over 200 random
-# packings. The tolerance guards a reordering, not rounding.
+# Two paths that unpack the same codes into the same half-precision blocks agree bit for
+# bit -- zero difference over 1000 random packings -- so this tolerance guards a
+# reordering, not rounding. Anything compared against a cached fp32 copy differs by half
+# precision's rounding instead, and is judged against REFERENCE_TOL below.
 SAME_PATH_TOL = dict(rtol=1e-5, atol=1e-5)
 # Against the exact fp32 unpack the difference is half-precision accumulation: ~5e-3
 # absolute where a row of the product lands near zero, 6.0e-4 of the output scale
-# elsewhere, so rtol carries the scale and atol the near-zero rows. atol=3e-3 fails 10
-# elements of the 200 packings; 4e-3 passes but spends 92% of the bound, leaving no
-# margin for the fresh packing each run draws. 5e-3 tops out at 74%.
+# elsewhere, so rtol carries the scale and atol the near-zero rows. Over 1000 packings
+# atol=3e-3 fails 76 elements and 4e-3 still fails one; 5e-3 tops out at 82% of the
+# bound. Halving rtol there costs another three points and buys nothing.
 REFERENCE_TOL = dict(rtol=1e-3, atol=5e-3)
 
 
@@ -108,13 +109,16 @@ class TestDenseCache(CacheCase):
         self.use_cache_mb(8)
         cached = kt.fused_w4a16_gemv_hdsq(x, packed, scales, zeros)
         self.assertEqual(len(kt._CACHE), 1, "a weight inside the budget must be cached")
+        self.assertIs(kt._CACHE[id(packed)][2].dtype, torch.float32,
+                      "a copy that fits is cached at the preferred dtype")
 
         self.use_cache_mb(0.001)
         streamed = kt.fused_w4a16_gemv_hdsq(x, packed, scales, zeros)
         self.assertEqual(len(kt._CACHE), 0, "the tiny budget must force the streamed path")
 
         expected = x @ _dense_reference(packed, scales, zeros).t()
-        torch.testing.assert_close(streamed, cached, **SAME_PATH_TOL)
+        # The streamed blocks are half precision, so the two disagree by that rounding.
+        torch.testing.assert_close(streamed, cached, **REFERENCE_TOL)
         torch.testing.assert_close(streamed, expected, **REFERENCE_TOL)
 
     def test_the_streamed_path_unpacks_its_blocks_to_half_precision(self):
@@ -161,8 +165,9 @@ class TestDenseCache(CacheCase):
         self.assertEqual(len(kt._CACHE), 0)
 
         expected = a @ _dense_reference(packed, scales, zeros).t() + a[:, outlier_idx] @ outlier_w.t()
-        # A batched GEMM and a block-wise stream disagree at a half ulp per output, unlike
-        # the single-token pair, so this one is judged against the reference tolerance.
+        # A batched GEMM and a block-wise stream disagree at a half ulp per output, and a
+        # cached fp32 copy against half-precision blocks by the same rounding, so these
+        # are judged against the reference tolerance.
         torch.testing.assert_close(streamed, cached, **REFERENCE_TOL)
         torch.testing.assert_close(streamed, expected, **REFERENCE_TOL)
 
@@ -171,7 +176,7 @@ class TestDenseCache(CacheCase):
         cached_gemv = kt.fused_w4a16_gemv_hdsq(a[:1], packed, scales, zeros, bias=bias, **kwargs)
         self.use_cache_mb(0.001)
         streamed_gemv = kt.fused_w4a16_gemv_hdsq(a[:1], packed, scales, zeros, bias=bias, **kwargs)
-        torch.testing.assert_close(streamed_gemv, cached_gemv, **SAME_PATH_TOL)
+        torch.testing.assert_close(streamed_gemv, cached_gemv, **REFERENCE_TOL)
         expected_gemv = (
             a[:1] @ _dense_reference(packed, scales, zeros).t()
             + a[:1, outlier_idx] @ outlier_w.t()
@@ -196,59 +201,61 @@ class TestDenseCache(CacheCase):
     def test_a_weight_over_the_quarter_cap_is_cached_when_the_whole_set_fits(self):
         # A head past the quarter cap is only streamed because caching it would evict a
         # layer that the next token needs. When the whole set fits nothing is evicted, so
-        # a 300 KiB half copy over the 256 KiB cap and a 100 KiB layer must both cache.
+        # a 600 KiB copy over the 256 KiB cap and a 200 KiB layer must both cache.
         self.use_cache_mb(1)
-        head = _quantize(600, 256)  # 300 KiB, past the 256 KiB quarter cap
-        layer = _quantize(200, 256)  # 100 KiB
-        kt.set_dense_working_set((600 + 200) * 256 * 2)
+        head = _quantize(600, 256)  # 600 KiB, past the 256 KiB quarter cap
+        layer = _quantize(200, 256)  # 200 KiB
+        kt.set_dense_working_set((600 + 200) * 256 * 4)
 
         self.assertIsNotNone(kt._dense_weight(*head), "a fitting whole set must cache the head")
+        self.assertIs(kt._CACHE[id(head[0])][2].dtype, torch.float32,
+                      "a fitting set is cached at the preferred dtype")
         self.assertIsNotNone(kt._dense_weight(*layer))
-        self.assert_cached_bytes((600 + 200) * 256 * 2)
+        self.assert_cached_bytes((600 + 200) * 256 * 4)
 
     def test_a_set_that_exactly_fills_the_budget_still_caches_the_head(self):
         self.use_cache_mb(1)
         kt.set_dense_working_set(1024 ** 2)
         self.assertIsNotNone(kt._dense_weight(*_quantize(300, 256)))
-        self.assert_cached_bytes(300 * 256 * 2)
+        self.assert_cached_bytes(300 * 256 * 4)
 
     def test_lru_drops_the_least_recently_used_weight(self):
-        # Eight half-precision 128 KiB entries fill a 1 MiB budget exactly, all at the
-        # entry cap.
+        # Four 256 KiB fp32 copies fill a 1 MiB budget exactly.
         self.use_cache_mb(1)
-        weights = [_quantize(256, 256) for _ in range(9)]
-        dense = [kt._dense_weight(*w) for w in weights[:8]]
-        self.assertTrue(all(d is not None for d in dense), "the first eight weights must all be cached")
-        self.assert_cached_bytes(8 * 256 * 256 * 2)
+        weights = [_quantize(256, 256) for _ in range(5)]
+        dense = [kt._dense_weight(*w) for w in weights[:4]]
+        self.assertTrue(all(d is not None for d in dense), "the first four weights must all be cached")
+        self.assert_cached_bytes(4 * 256 * 256 * 4)
 
         # A cache hit is a use: it must protect the entry from the next eviction.
         self.assertIs(kt._dense_weight(*weights[0]), dense[0])
 
-        self.assertIsNotNone(kt._dense_weight(*weights[8]))
+        self.assertIsNotNone(kt._dense_weight(*weights[4]))
         keys = [id(w[0]) for w in weights]
         self.assertNotIn(keys[1], kt._CACHE, "the least recently used weight must be evicted")
-        for index in (0, 2, 3, 4, 5, 6, 7, 8):
+        for index in (0, 2, 3, 4):
             self.assertIn(keys[index], kt._CACHE, f"weight {index} should have survived")
-        self.assert_cached_bytes(8 * 256 * 256 * 2)
+        self.assert_cached_bytes(4 * 256 * 256 * 4)
 
     def _fill_with_layer_weights(self, count, rows=400):
-        """Cache `count` layer-sized weights (200 KiB of half-precision copy each)."""
+        """Cache `count` layer-sized weights (400 KiB of fp32 copy each)."""
         for _ in range(count):
             self.assertIsNotNone(kt._dense_weight(*_quantize(rows, 256)))
 
     def test_a_weight_inside_the_entry_cap_is_cached_in_half_precision(self):
-        # 2 MiB budget, 512 KiB entry cap. Four layers hold 800 KiB, and a 400 KiB half
-        # copy is inside both the cap and what is left, so it is kept rather than streamed:
-        # streaming would re-expand the packed weight on every token.
+        # 2 MiB budget, 512 KiB entry cap. Four layers hold 1.6 MiB in fp32, and an 800 KiB
+        # fp32 copy is past the cap while its 400 KiB half copy is inside both the cap and
+        # what is left, so it lands in half precision rather than streaming: streaming would
+        # re-expand the packed weight on every token.
         self.use_cache_mb(2)
         kt.set_dense_working_set(4 * 1024 ** 2)  # above the budget, so the cap applies
-        self._fill_with_layer_weights(4)  # four 200 KiB copies: 800 KiB held
+        self._fill_with_layer_weights(4)  # four 400 KiB copies: 1.6 MiB held
 
         dense = kt._dense_weight(*_quantize(800, 256))
 
         self.assertIsNotNone(dense)
         self.assertIs(dense.dtype, torch.float16)
-        self.assert_cached_bytes(4 * (400 * 256 * 2) + (800 * 256 * 2))
+        self.assert_cached_bytes(4 * (400 * 256 * 4) + (800 * 256 * 2))
 
     def test_a_half_precision_copy_projects_like_the_streamed_weight(self):
         rows, cols = 800, 256
@@ -269,63 +276,85 @@ class TestDenseCache(CacheCase):
         torch.testing.assert_close(cached, expected, **REFERENCE_TOL)
         torch.testing.assert_close(cached, streamed, **SAME_PATH_TOL)
 
+    def test_a_weight_over_half_the_budget_streams_even_with_room_to_spare(self):
+        # 1 MiB budget, empty cache, a 600 KiB weight: it would fit the room free, but a
+        # copy over half the budget leaves too little for the weights the next token reads,
+        # so the cap streams it in either dtype rather than letting one matrix take most
+        # of the cache.
+        self.use_cache_mb(1)
+        self.assertIsNone(kt._WORKING_SET_BYTES)
+
+        self.assertIsNone(kt._dense_weight(*_quantize(600, 256)))
+        self.assert_cached_bytes(0)
+
     def test_a_weight_over_the_cap_is_cached_when_it_fits_the_free_budget(self):
         # The reported run, scaled down: a 519 MiB vocabulary head inside a 2070 MiB
         # budget whose footprint the loader never recorded, so the cap still applied and
-        # the head streamed for ~650 ms a token. Here an empty 1 MiB cache and a 300 KiB
-        # weight: over the 256 KiB cap, but it fits in what is free, evicting nothing.
-        self.use_cache_mb(1)
+        # the head streamed for ~650 ms a token. Here an empty 2 MiB cache and a 600 KiB
+        # weight: over the 512 KiB cap, but it fits what is free, evicting nothing, so it
+        # is kept at the preferred dtype rather than downgraded or streamed.
+        self.use_cache_mb(2)
         self.assertIsNone(kt._WORKING_SET_BYTES)
 
         dense = kt._dense_weight(*_quantize(600, 256))
 
         self.assertIsNotNone(dense, "a weight that fits the free budget must not stream")
-        self.assertIs(dense.dtype, torch.float16)
-        self.assert_cached_bytes(600 * 256 * 2)
+        self.assertIs(dense.dtype, torch.float32)
+        self.assert_cached_bytes(600 * 256 * 4)
 
     def test_a_cached_weight_is_not_downgraded_by_its_own_footprint(self):
-        # 2 MiB budget, 600 KiB of layers, then a 400 KiB weight: it fits in the free
-        # budget, so it caches. On the next call its own 400 KiB must not count as
+        # 2 MiB budget, 1.2 MiB of layers, then an 800 KiB weight: it fits in what is
+        # left, so it caches. On the next call its own 800 KiB must not count as
         # competition, or the copy is evicted and rebuilt for nothing.
         self.use_cache_mb(2)
         self.assertIsNone(kt._WORKING_SET_BYTES)
-        self._fill_with_layer_weights(3)  # three 200 KiB layers: 600 KiB held
+        self._fill_with_layer_weights(3)  # three 400 KiB layers: 1.2 MiB held
         weight = _quantize(800, 256)
 
         first = kt._dense_weight(*weight)
         second = kt._dense_weight(*weight)
 
-        self.assertIs(first.dtype, torch.float16)
+        self.assertIs(first.dtype, torch.float32)
         self.assertIs(second, first, "the cached copy must be served again")
-        self.assert_cached_bytes(3 * (400 * 256 * 2) + (800 * 256 * 2))
+        self.assert_cached_bytes(3 * (400 * 256 * 4) + (800 * 256 * 4))
 
-    def test_every_cached_copy_is_half_precision(self):
-        # The store is half precision whatever the budget: a GEMV reads it as fast as an
-        # fp32 copy, the unpack writes half the bytes, and the cache holds half as much.
-        for mb in (1, 4):
-            with self.subTest(budget_mb=mb):
-                self.use_cache_mb(mb)
-                kt.set_dense_working_set(400 * 256 * 2)
+    def test_a_copy_is_half_precision_only_when_the_preferred_one_does_not_fit(self):
+        # The preferred copy is fp32 whenever the whole set fits: a CPU GEMV projects it
+        # about a quarter faster than the half copy.
+        self.use_cache_mb(4)
+        kt.set_dense_working_set(400 * 256 * 4)
 
-                dense = kt._dense_weight(*_quantize(400, 256))
+        dense = kt._dense_weight(*_quantize(400, 256))
 
-                self.assertIs(dense.dtype, torch.float16)
-                self.assert_cached_bytes(400 * 256 * 2)
+        self.assertIs(dense.dtype, torch.float32)
+        self.assert_cached_bytes(400 * 256 * 4)
+
+        # When the preferred copy would have to evict what is already resident, half
+        # precision is the fallback: 512 rows are 512 KiB in fp32 (past the 256 KiB entry
+        # cap of a 1 MiB budget) but a 256 KiB half copy, which fits what is free.
+        self.use_cache_mb(1)
+        kt.set_dense_working_set(3 * 1024 ** 2)
+        self._fill_with_layer_weights(3, rows=256)  # three 256 KiB copies: 768 KiB held
+
+        dense = kt._dense_weight(*_quantize(512, 256))
+
+        self.assertIs(dense.dtype, torch.float16)
+        self.assert_cached_bytes(512 * 256 * 2 + 3 * 256 * 256 * 4)
 
     def test_a_budget_below_the_layer_set_keeps_only_the_head(self):
-        # The measured cliff: 1 MiB budget, 1.5 MiB of layers and a 400 KiB head. Every
+        # The measured cliff: 1 MiB budget, 2 MiB of layers and a 400 KiB head. Every
         # layer weight would be evicted before the next pass read it, so none is cached
         # and nothing is rebuilt twice; the head, read once per token, stays resident.
         self.use_cache_mb(1)
         layers = [_quantize(256, 256) for _ in range(8)]
         head = _quantize(400, 256)
-        layer_bytes = 8 * 256 * 256 * 2
-        head_bytes = 400 * 256 * 2
+        layer_bytes = 8 * 256 * 256 * 4
+        head_bytes = 400 * 256 * 4
         kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
 
         self.assertIsNone(kt._dense_weight(*layers[0]), "no layer weight may be kept")
         first_head = kt._dense_weight(*head)
-        self.assertIs(first_head.dtype, torch.float16)
+        self.assertIs(first_head.dtype, torch.float32, "the head fits the budget as it is")
         self.assert_cached_bytes(head_bytes)
         self.assertEqual(len(kt._CACHE), 1, "the head must be the only entry")
 
@@ -341,8 +370,8 @@ class TestDenseCache(CacheCase):
         self.use_cache_mb(2)
         layers = [_quantize(256, 256) for _ in range(6)]
         head = _quantize(400, 256)
-        layer_bytes = 6 * 256 * 256 * 2
-        head_bytes = 400 * 256 * 2
+        layer_bytes = 6 * 256 * 256 * 4
+        head_bytes = 400 * 256 * 4
         kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
 
         self.assertTrue(all(kt._dense_weight(*layer) is not None for layer in layers))
@@ -355,10 +384,10 @@ class TestDenseCache(CacheCase):
         # it with the rest. Measured at 1.6 GiB: 2458 ms/token that way against 1410 with
         # the layers streamed, so the head -- the one weight every token reads -- stays.
         self.use_cache_mb(2)
-        layers = [_quantize(256, 256) for _ in range(14)]
+        layers = [_quantize(256, 256) for _ in range(8)]
         head = _quantize(900, 256)
-        layer_bytes = 14 * 256 * 256 * 2
-        head_bytes = 900 * 256 * 2
+        layer_bytes = 8 * 256 * 256 * 4
+        head_bytes = 900 * 256 * 4
         kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
         self.assertLessEqual(layer_bytes, 2 * 1024 ** 2, "the layers alone must fit")
         self.assertGreater(layer_bytes + head_bytes, 2 * 1024 ** 2, "both must not")
@@ -372,21 +401,21 @@ class TestDenseCache(CacheCase):
         # Below the layer set, the head is the one matrix every token reads: half a
         # megabyte of copy beats re-expanding 151936 rows a token.
         self.use_cache_mb(1)
-        head = _quantize(1200, 256)  # 600 KiB as a half copy
-        head_bytes = 1200 * 256 * 2
-        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 2,
+        head = _quantize(1200, 256)  # 1.2 MiB in fp32, 600 KiB as the half fallback
+        head_bytes = 1200 * 256 * 4
+        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4,
                                  head_packed=head[0])
 
         dense = kt._dense_weight(*head)
 
-        self.assertIs(dense.dtype, torch.float16)
-        self.assert_cached_bytes(head_bytes)
+        self.assertIs(dense.dtype, torch.float16, "over the budget, so half precision it is")
+        self.assert_cached_bytes(1200 * 256 * 2)
 
     def test_a_head_too_large_for_the_budget_is_streamed(self):
         self.use_cache_mb(1)
-        head = _quantize(2400, 256)  # 1.2 MiB as a half copy, over the 1 MiB budget
-        head_bytes = 2400 * 256 * 2
-        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 2,
+        head = _quantize(2400, 256)  # 2.4 MiB in fp32 and 1.2 MiB as a half copy
+        head_bytes = 2400 * 256 * 4
+        kt.set_dense_working_set(head_bytes + 6 * 256 * 256 * 4,
                                  head_packed=head[0])
 
         self.assertIsNone(kt._dense_weight(*head))
@@ -399,8 +428,8 @@ class TestDenseCache(CacheCase):
         self.use_cache_mb(2)
         layers = [_quantize(256, 256) for _ in range(4)]
         head = _quantize(400, 256)
-        layer_bytes = 4 * 256 * 256 * 2
-        head_bytes = 400 * 256 * 2
+        layer_bytes = 4 * 256 * 256 * 4
+        head_bytes = 400 * 256 * 4
         kt.set_dense_working_set(layer_bytes + head_bytes, head_packed=head[0])
         self.assertTrue(all(kt._dense_weight(*layer) is not None for layer in layers))
         self.assertIsNotNone(kt._dense_weight(*head))
@@ -408,7 +437,7 @@ class TestDenseCache(CacheCase):
         kt.set_dense_working_set(3 * (layer_bytes + head_bytes), head_packed=head[0])
 
         self.assertIsNone(kt._dense_weight(*layers[0]), "the layer must stream now")
-        self.assert_cached_bytes(3 * 256 * 256 * 2 + head_bytes)
+        self.assert_cached_bytes(3 * 256 * 256 * 4 + head_bytes)
 
     def test_in_place_edit_invalidates_the_cached_copy(self):
         self.use_cache_mb(8)

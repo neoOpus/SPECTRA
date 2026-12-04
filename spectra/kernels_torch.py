@@ -31,14 +31,13 @@ GROUP_SIZE = 32
 # weights are re-read every token, so the working set that fits is kept and only
 # the least recently used entries are dropped to make room.
 #
-# What every dense copy is stored as. Half precision halves what the cache holds and
-# the write that builds it, and a decode step's GEMV -- one token against a matrix, so
-# bandwidth bound -- measures the same speed as fp32: on the qwen2.5-0.5b shapes, a
-# 31.7 ms head GEMV becomes 27.6 ms, the 1.49 ms gate 1.51 and the 1.09 ms down 0.95,
-# while the head's build drops 447 -> 379 ms and a layer's 16.0 -> 9.5 ms. A batched
-# GEMM is the exception on a CPU without an fp16 kernel: the same gate takes 8.8 ms at
-# 64 rows as fp32 and 49 ms this way, so _project casts the copy up for those.
-_DENSE_DTYPE = torch.float16
+# The dense copy the cache prefers. It is not always the copy it keeps: half precision
+# halves what the cache holds and the write that builds it, and on this CPU it is also
+# slower to project -- the 169-projection decode pass takes 114 ms against 94 as fp32 (124
+# against 98 through F.linear), the 151936 x 896 head 28.2 against 19.9 -- so it is the
+# fallback for a weight whose fp32 copy cannot stay resident, not the store. _dense_weight
+# picks per weight, and the loader budgets the working set in these bytes.
+_DENSE_DTYPE = torch.float32
 
 # The budget follows the machine instead of a fixed 8 GiB, which was both too
 # large for a host that could not spare it and too small for a bigger model: it
@@ -95,8 +94,8 @@ _HEAD_PACKED: Optional[torch.Tensor] = None
 
 
 def dense_element_bytes() -> int:
-    """Bytes per element in the dense cache: the loader budgets in these units."""
-    return 2 if _DENSE_DTYPE is torch.float16 else 4
+    """Bytes per element the loader budgets: the preferred dtype, not the half fallback."""
+    return _DENSE_DTYPE.itemsize
 
 
 def set_dense_working_set(total_bytes: int,
@@ -290,6 +289,10 @@ def _build_dense(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tens
     rows, groups = scales.shape
     dense = torch.empty((rows, groups * GROUP_SIZE), dtype=dtype)
     step = _block_rows(groups * GROUP_SIZE, dense.element_size())
+    # Converted once for the whole matrix rather than once per block: the conversion is
+    # the same work either way, but a 33-block head otherwise pays 33 dispatches and 33
+    # allocations for it.
+    scales, zeros = scales.to(dtype), zeros.to(dtype)
     for start in range(0, rows, step):
         end = min(start + step, rows)
         dense[start:end] = _dequant_rows(packed_w, scales, zeros, start, end, dtype)
@@ -305,7 +308,7 @@ def _build_dense(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tens
 def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor,
                   outlier_idx: Optional[torch.Tensor] = None,
                   outlier_w: Optional[torch.Tensor] = None) -> Optional[torch.Tensor]:
-    """Dense copy of the weight in half precision, or None to stream it instead.
+    """Dense copy of the weight: the preferred dtype, fp16 when only that fits, else None.
 
     None means the copy would not fit the budget. A budget below the working set keeps
     the vocabulary head and nothing else (`head_only` below). Passing the outliers folds
@@ -316,10 +319,11 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
 
     rows, groups = scales.shape
     limit = cache_limit_bytes()
-    # What the cache holds for this weight, which is the size every cap below judges: a
-    # matrix costs what its dense copy costs, not what an fp32 one would. The working set
-    # the loader reports is measured the same way.
-    footprint = rows * groups * GROUP_SIZE * dense_element_bytes()
+    # The copy the cache prefers and the half-precision one it falls back to. Every cap
+    # below judges the preferred copy, which is what the loader budgets; the fallback is
+    # taken only where that copy is too large to keep the matrix resident.
+    dense_bytes = rows * groups * GROUP_SIZE * _DENSE_DTYPE.itemsize
+    half_bytes = rows * groups * GROUP_SIZE * 2
     key = id(packed_w)
     entry = _CACHE.get(key)
     # What this weight already holds does not compete with its own new copy; counting it
@@ -328,6 +332,7 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
 
     fits = _WORKING_SET_BYTES is not None and 0 < _WORKING_SET_BYTES <= limit
     head_only = not fits and _HEAD_PACKED is not None
+    dtype = _DENSE_DTYPE
     # Under the working set a sequential pass reuses nothing: each weight is evicted
     # before the next pass reads it, so every insert is paid for and never repaid -- and
     # a full fp32 rebuild per weight per token is far worse than the fp16 block the
@@ -344,36 +349,38 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # The head owns the whole budget, so neither cap below applies: the quarter of it
         # one entry may claim, and the half it may claim out of the room it finds free,
         # both exist to stop one weight starving the others, and this policy keeps none.
-        # Only the head's own size decides.
-        if footprint > limit:
+        # Only the head's own size decides: the preferred copy when it fits, half precision
+        # when only that does, streamed when neither.
+        if half_bytes > limit:
             return None
-    elif footprint > limit // 4 and not fits:
-        # One weight may not claim more than a quarter of the budget: caching a matrix
-        # that large would evict everything else on every pass, so it is streamed instead.
-        # That only holds while the whole working set does not fit; when it does, nothing
-        # is evicted and the cap would stream a matrix such as the vocabulary head for no
-        # reason -- its read is most of a step. A working set of 0 means the loader counted
-        # no weights, which is a failed measurement rather than a model that reads nothing:
-        # keep the cap for that.
-        #
-        # This is the unknown-footprint case (a loader that registered no head, so there is
-        # no matrix to single out), and the cap applies -- but only to a weight that would
-        # have to evict something. One that fits in what is still free costs no other
-        # weight its slot, and half the budget is the most one such weight may claim, so an
-        # unknown footprint cannot hand the whole cache to a single matrix. Streaming would
-        # re-expand the packed weight on every token, which costs more than any copy this
-        # leaves resident.
-        if not (held + footprint <= limit and footprint <= limit // 2):
+        if dense_bytes > limit:
+            dtype = torch.float16
+    elif not fits and dense_bytes > limit // 4:
+        # One weight may not claim more than a quarter of the budget while the whole
+        # working set does not fit: caching a matrix that large would evict everything
+        # else on every pass. Over half the budget it streams in either dtype, since the
+        # half copy would still leave too little room for the weights the next token reads,
+        # so an unknown footprint cannot hand most of the cache to a single matrix. Inside
+        # that, the cap applies only to a weight that would have to evict something: one
+        # that fits in the room still free takes no other weight's slot and keeps the
+        # preferred dtype, and only one that would evict takes the half copy. A working
+        # set of 0 means the loader counted no weights, a failed measurement rather than a
+        # model that reads nothing, so the cap holds there too.
+        if half_bytes > limit // 4:
             return None
+        if held + dense_bytes > limit:
+            dtype = torch.float16
 
     # The version counters catch in-place overwrites, which the engine's
     # offload buffers do between layers.
     versions = (packed_w._version, scales._version, zeros._version)
 
     if entry is not None:
-        if entry[1] == versions and entry[2].dtype is _DENSE_DTYPE:
+        if entry[1] == versions and entry[2].dtype is dtype:
             _CACHE.move_to_end(key)
             return entry[2]
+        # A policy change (the loader filling in the working set) can move a weight
+        # between the fp32 and half copies; rebuild at the dtype now wanted.
         _drop(key)
 
     if head_only:
@@ -383,7 +390,7 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
             if stale != key:
                 _drop(stale)
 
-    dense, merged = _build_dense(packed_w, scales, zeros, _DENSE_DTYPE, outlier_idx, outlier_w)
+    dense, merged = _build_dense(packed_w, scales, zeros, dtype, outlier_idx, outlier_w)
     nbytes = dense.numel() * dense.element_size()
     while _CACHE and _CACHE_BYTES + nbytes > limit:
         _drop(next(iter(_CACHE)))
@@ -406,6 +413,9 @@ def _streamed_project(x: torch.Tensor, packed_w: torch.Tensor, scales: torch.Ten
     out = torch.empty((x.shape[0], rows), dtype=torch.float32)
     step = _block_rows(groups * GROUP_SIZE, 2, _STREAM_BLOCK_BYTES)
     dtype = torch.float16
+    # Converted once for the pass rather than once per block: 17 blocks otherwise pay 17
+    # dispatches and 17 allocations for the same conversion.
+    scales, zeros = scales.to(dtype), zeros.to(dtype)
     half_x = x.to(dtype)
     for start in range(0, rows, step):
         end = min(start + step, rows)
@@ -438,14 +448,13 @@ def _project(a: torch.Tensor, packed_w: torch.Tensor, scales: torch.Tensor, zero
     if dense is None:
         out = _streamed_project(x, packed_w, scales, zeros)
     else:
-        # A single token is bandwidth bound, so the resident half copy projects as fast as
-        # an fp32 one. A batched GEMM is not: on a CPU without an fp16 kernel it runs at a
-        # fraction of the fp32 rate (a 4864x896 layer takes 49 ms at 64 rows, 8.8 ms as
-        # fp32), so prefill casts that one copy up for the call. Over a 64-token prefill
-        # of the 0.5B model that is 1595 ms against 1222 all-fp32, where the half GEMM
-        # path took 4337. Decode is a wash between the two stores -- 277 ms/token here
-        # against 276.7 all-fp32 on this container -- and the half copy is what keeps the
-        # set resident to begin with.
+        # A batched GEMM on a CPU without an fp16 kernel runs at a fraction of the fp32
+        # rate (a 4864x896 layer takes 49 ms at 64 rows, 8.8 ms as fp32), so prefill casts
+        # that one copy up for the call. Over a 64-token prefill of the 0.5B model that is
+        # 1595 ms against 1222 all-fp32, where the half GEMM path took 4337. Single-token
+        # decode keeps the copy's own dtype: a half copy projects slower (114 ms for the
+        # 169 projections against 94 as fp32), which is the price of keeping a set resident
+        # that the fp32 budget cannot hold.
         weight = dense if single else dense.float()
         out = F.linear(x.to(weight.dtype), weight).float()
     if bias is not None:
