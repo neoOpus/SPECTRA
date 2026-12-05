@@ -87,6 +87,7 @@ class CacheCase(unittest.TestCase):
         kt._CACHE_SOURCE = None
         kt._PACKED_BYTES = None
         kt._WORKING_SET_BYTES = None
+        kt._PINNED = None
 
     def use_cache_mb(self, mb):
         """Budget the cache at `mb` megabytes, as the env override does."""
@@ -318,6 +319,41 @@ class TestDenseCache(CacheCase):
         again = [kt._dense_weight(*layer) for layer in layers]
         self.assertTrue(all(a is d for a, d in zip(again, pinned)),
                         "the next pass must read the same copies, not rebuild them")
+
+    def test_the_partial_tier_pins_the_largest_weights_first(self):
+        # A budget under half the set, told the size of every weight: the fill takes the
+        # biggest copies first instead of the ones the pass reaches first. Without the sizes
+        # this head, being last in the pass, is the weight left streaming -- at 900 MiB on
+        # the 0.5B container that was 260 MiB of head unpacked a token and 218 MiB of the
+        # budget idle, against 42 MiB streamed and 366 -> 275 ms a projection pass when
+        # pinned by size (measured in one process, alternating the two fills).
+        self.use_cache_mb(1)
+        head = _quantize(1200, 256)                        # 1.2 MiB dense, 600 KiB at half
+        layers = [_quantize(256, 256) for _ in range(8)]   # 256 KiB dense, 128 KiB at half
+        sizes = [(id(head[0]), 1200 * 256 * 4)]
+        sizes += [(id(layer[0]), 256 * 256 * 4) for layer in layers]
+        kt.set_dense_working_set((1200 + 8 * 256) * 256 * 4, sizes)
+
+        self.assertEqual(kt._PINNED, {key for key, _ in sizes[:4]},
+                         "the plan is the head and the next three layers, 984 KiB of 1024")
+
+        pinned_head = kt._dense_weight(*head)
+        self.assertIsNotNone(pinned_head, "the largest weight must be pinned, not streamed")
+        self.assertIs(pinned_head.dtype, torch.float16)
+        pinned_layers = [kt._dense_weight(*layer) for layer in layers]
+        self.assertTrue(all(d is not None for d in pinned_layers[:3]))
+        self.assertTrue(all(d is None for d in pinned_layers[3:]),
+                        "what the budget cannot hold streams, unbuilt")
+        self.assert_cached_bytes(984 * 1024)
+
+        # Pinned means pinned: the next pass reads the same copies and evicts nothing, even
+        # though a streamed layer is asked for in between.
+        self.assertIs(kt._dense_weight(*layers[7]), None)
+        self.assertIs(kt._dense_weight(*head), pinned_head)
+        again = [kt._dense_weight(*layer) for layer in layers[:3]]
+        self.assertTrue(all(a is b for a, b in zip(again, pinned_layers)),
+                        "a fill must never drop or rebuild what it kept")
+        self.assert_cached_bytes(984 * 1024)
 
     def test_a_budget_that_holds_the_layer_set_still_caches_them(self):
         # Same weights, twice the budget: the layers fit, so nothing is streamed and the

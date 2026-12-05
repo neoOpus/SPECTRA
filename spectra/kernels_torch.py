@@ -89,6 +89,10 @@ _CONVERTED: "OrderedDict[int, tuple]" = OrderedDict()
 # engine.load fills it in; None means unknown, and then the LRU and the whole-budget
 # test in _dense_weight are all that decide.
 _WORKING_SET_BYTES: Optional[int] = None
+# ids of the weights a fill keeps, decided once from the whole set: the largest copies
+# first, while the budget lasts. None means the loader handed over no sizes, and then the
+# pass order decides and a weight stays as long as there is room for it.
+_PINNED: Optional[set] = None
 
 
 def dense_element_bytes() -> int:
@@ -96,16 +100,37 @@ def dense_element_bytes() -> int:
     return _DENSE_DTYPE.itemsize
 
 
-def set_dense_working_set(total_bytes: int) -> None:
+def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None) -> None:
     """Record the dense bytes one pass reads, so a weight that fits is not streamed.
 
     The loader is the only writer: after fusion it can see that a tied head and
     the embedding share one buffer, which no single weight reveals. It lives here
     rather than travelling through the kernel signatures, which mirror the Triton
     ones, and the policy it feeds is this module's cache anyway.
+
+    `sizes` optionally carries (id(packed weight), dense bytes) for every unique weight and
+    decides which of them a fill keeps. Pass order would decide it otherwise, and a
+    vocabulary head the pass reaches last is the weight a first-come fill cannot take: at
+    900 MiB that left 218 MiB of the budget idle and streamed the whole head every token,
+    where the same budget holds the head plus the widest layer matrices and streams 42 MiB.
+    Measured over the 169-projection pass on the 0.5B container: 366 ms a pass in pass order
+    against 275 filled by size (283 and 185 ms at their best). A whole 9-token decode does
+    not separate the two on this host -- the ~90 ms lands inside its +/-200 ms of drift --
+    so the pass is where the effect is visible.
     """
-    global _WORKING_SET_BYTES
+    global _WORKING_SET_BYTES, _PINNED
     _WORKING_SET_BYTES = max(0, int(total_bytes))
+    if sizes is None:
+        _PINNED = None
+        return
+    limit = cache_limit_bytes()
+    pinned, held = set(), 0
+    for key, dense_bytes in sorted(sizes, key=lambda item: -item[1]):
+        half = max(0, int(dense_bytes)) // 2
+        if held + half <= limit:
+            pinned.add(key)
+            held += half
+    _PINNED = pinned
 
 
 def _free_ram_bytes() -> int:
@@ -364,14 +389,23 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # between the fp32 and half copies; rebuild at the dtype now wanted.
         _drop(key)
 
-    if fill and _CACHE_BYTES + nbytes > limit:
-        # Spend the budget on the weights the pass reaches first and stream the rest: those
-        # are read again on the next token, where an evicting LRU would have rebuilt them
-        # for nothing. Checked before the unpack, so a streamed weight costs no build.
-        return None
+    if fill:
+        # Spend the budget on the weights the plan keeps and stream the rest: those are read
+        # again on the next token, where an evicting LRU would have rebuilt them for nothing.
+        # Checked before the unpack, so a streamed weight costs no build. Without a plan the
+        # pass order decides and a weight stays while the budget still has room for it.
+        keep = _PINNED
+        if keep is not None:
+            if key not in keep:
+                return None
+        elif _CACHE_BYTES + nbytes > limit:
+            return None
 
     dense, merged = _build_dense(packed_w, scales, zeros, dtype, outlier_idx, outlier_w)
-    while _CACHE and _CACHE_BYTES + nbytes > limit:
+    # A fill never evicts: its weights are pinned for the run, and the plan fits by
+    # construction. Every other state holds the whole set, so this only fires when the
+    # recorded footprint is out of date.
+    while not fill and _CACHE and _CACHE_BYTES + nbytes > limit:
         _drop(next(iter(_CACHE)))
     _CACHE[key] = (packed_w, versions, dense)
     _CACHE_BYTES += nbytes

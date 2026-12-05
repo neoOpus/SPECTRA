@@ -1208,14 +1208,19 @@ class SpectraUniversalEngine:
             dense_elem = dense_element_bytes()
             seen_weights = set()
             working_set = 0
+            sizes = []
             for module in model.modules():
                 if isinstance(module, SpectraFusedLinear) and module.packed_weight is not None:
                     key = id(module.packed_weight)
                     if key in seen_weights:  # a tied head shares the embedding's buffer
                         continue
                     seen_weights.add(key)
-                    working_set += module.out_features * module.in_features * dense_elem
-            set_dense_working_set(working_set)
+                    dense_bytes = module.out_features * module.in_features * dense_elem
+                    working_set += dense_bytes
+                    sizes.append((key, dense_bytes))
+            # The sizes let a budget under half the set keep its largest weights instead of
+            # the ones the pass happens to reach first.
+            set_dense_working_set(working_set, sizes)
             print(f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB")
 
         # 8. Universal RoPE Initialization across architectures
