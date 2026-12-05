@@ -26,6 +26,16 @@ SAME_PATH_TOL = dict(rtol=1e-5, atol=1e-5)
 # elsewhere, so rtol carries the scale and atol the near-zero rows. Over 1000 packings
 # atol=3e-3 fails 76 elements and 4e-3 still fails one; 5e-3 tops out at 82% of the
 # bound. Halving rtol there costs another three points and buys nothing.
+#
+# Passing at this tolerance means agreement inside it, never bit-identity with fp32. The
+# fp16 copy is the path these comparisons exist for -- it is the whole-set tier whenever
+# the budget lands between half and all of the footprint, which is now the default below
+# it -- and at model scale that copy is outside these bounds: one decode step of the 0.5B
+# container with every weight in fp16 against the fp32 cached run differs by up to 0.594
+# of logit, mean 0.126, on logits with a standard deviation of 2.82, top-1 unchanged and
+# top-5 reordered. The 128- and 256-wide rows here stay inside the bounds because their
+# accumulation is shorter; do not read a green fp16 case as fp32 parity, and do not carry
+# this tolerance to model outputs.
 REFERENCE_TOL = dict(rtol=1e-3, atol=5e-3)
 
 
@@ -228,6 +238,9 @@ class TestDenseCache(CacheCase):
             self.assertIsNotNone(kt._dense_weight(*_quantize(rows, 256)))
 
     def test_a_half_precision_copy_projects_like_the_streamed_weight(self):
+        # The whole-set fp16 tier in miniature: the copy this keeps is half precision, and
+        # it is compared within REFERENCE_TOL, so a pass says it agrees to 1e-3/5e-3 on
+        # this 256-wide row -- not that it equals the fp32 projection.
         rows, cols = 800, 256
         packed, scales, zeros = _quantize(rows, cols, zero=8)
         x = torch.randn(1, cols)
@@ -320,22 +333,22 @@ class TestDenseCache(CacheCase):
         self.assertTrue(all(a is d for a, d in zip(again, pinned)),
                         "the next pass must read the same copies, not rebuild them")
 
-    def test_the_partial_tier_pins_the_largest_weights_first(self):
-        # A budget under half the set, told the size of every weight: the fill takes the
-        # biggest copies first instead of the ones the pass reaches first. Without the sizes
-        # this head, being last in the pass, is the weight left streaming -- at 900 MiB on
-        # the 0.5B container that was 260 MiB of head unpacked a token and 218 MiB of the
-        # budget idle, against 42 MiB streamed and 366 -> 275 ms a projection pass when
-        # pinned by size (measured in one process, alternating the two fills).
+    def test_the_partial_tier_pins_the_head_then_a_layer_prefix(self):
+        # A budget under half the set: the head is pinned first, because the pass reaches it
+        # last and a first-come fill never has room left for it, then whole layers in pass
+        # order while the budget lasts. 600 KiB of head plus three 128 KiB layers is 984 of
+        # 1024; the four remaining layers stream. On the 0.5B container at 900 MiB the head
+        # alone being left out cost 260 MiB of re-unpack a token and 218 MiB of idle budget.
         self.use_cache_mb(1)
         head = _quantize(1200, 256)                        # 1.2 MiB dense, 600 KiB at half
         layers = [_quantize(256, 256) for _ in range(8)]   # 256 KiB dense, 128 KiB at half
-        sizes = [(id(head[0]), 1200 * 256 * 4)]
-        sizes += [(id(layer[0]), 256 * 256 * 4) for layer in layers]
-        kt.set_dense_working_set((1200 + 8 * 256) * 256 * 4, sizes)
+        sizes = [(id(layer[0]), 256 * 256 * 4) for layer in layers]   # pass order: head last
+        sizes.append((id(head[0]), 1200 * 256 * 4))
+        kt.set_dense_working_set((1200 + 8 * 256) * 256 * 4, sizes, head_key=id(head[0]))
 
-        self.assertEqual(kt._PINNED, {key for key, _ in sizes[:4]},
-                         "the plan is the head and the next three layers, 984 KiB of 1024")
+        self.assertEqual(kt._PINNED, {id(head[0]), id(layers[0][0]),
+                                      id(layers[1][0]), id(layers[2][0])},
+                         "the plan is the head and the first three layers, 984 KiB of 1024")
 
         pinned_head = kt._dense_weight(*head)
         self.assertIsNotNone(pinned_head, "the largest weight must be pinned, not streamed")
@@ -354,6 +367,22 @@ class TestDenseCache(CacheCase):
         self.assertTrue(all(a is b for a, b in zip(again, pinned_layers)),
                         "a fill must never drop or rebuild what it kept")
         self.assert_cached_bytes(984 * 1024)
+
+    def test_a_weight_too_big_for_the_whole_budget_is_never_pinned(self):
+        # The must-fit-at-all rule outranks the plan: a matrix whose half-precision copy is
+        # larger than the entire budget cannot be kept, and the fill leaves it to stream
+        # instead of evicting everything else to hold part of it.
+        self.use_cache_mb(1)
+        head = _quantize(300, 256)                         # 150 KiB at half, fits
+        vast = _quantize(4096, 256)                        # 2 MiB at half: over the whole budget
+        sizes = [(id(vast[0]), 4096 * 256 * 4), (id(head[0]), 300 * 256 * 4)]
+        kt.set_dense_working_set((4096 + 300) * 256 * 4, sizes, head_key=id(head[0]))
+
+        self.assertEqual(kt._PINNED, {id(head[0])}, "only the head fits")
+        self.assertIsNotNone(kt._dense_weight(*head))
+        self.assertIsNone(kt._dense_weight(*vast),
+                          "a weight that cannot fit the budget on its own must stream")
+        self.assert_cached_bytes(300 * 256 * 2)
 
     def test_a_budget_that_holds_the_layer_set_still_caches_them(self):
         # Same weights, twice the budget: the layers fit, so nothing is streamed and the

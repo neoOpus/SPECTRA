@@ -89,9 +89,9 @@ _CONVERTED: "OrderedDict[int, tuple]" = OrderedDict()
 # engine.load fills it in; None means unknown, and then the LRU and the whole-budget
 # test in _dense_weight are all that decide.
 _WORKING_SET_BYTES: Optional[int] = None
-# ids of the weights a fill keeps, decided once from the whole set: the largest copies
-# first, while the budget lasts. None means the loader handed over no sizes, and then the
-# pass order decides and a weight stays as long as there is room for it.
+# ids of the weights a fill keeps, decided once from the whole set: the head, then a prefix
+# of the layer weights that fits beside it. None means the loader handed over no sizes, and
+# then the pass order decides and a weight stays as long as there is room for it.
 _PINNED: Optional[set] = None
 
 
@@ -100,7 +100,8 @@ def dense_element_bytes() -> int:
     return _DENSE_DTYPE.itemsize
 
 
-def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None) -> None:
+def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None,
+                          head_key: Optional[int] = None) -> None:
     """Record the dense bytes one pass reads, so a weight that fits is not streamed.
 
     The loader is the only writer: after fusion it can see that a tied head and
@@ -108,15 +109,11 @@ def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None) -> Non
     rather than travelling through the kernel signatures, which mirror the Triton
     ones, and the policy it feeds is this module's cache anyway.
 
-    `sizes` optionally carries (id(packed weight), dense bytes) for every unique weight and
-    decides which of them a fill keeps. Pass order would decide it otherwise, and a
-    vocabulary head the pass reaches last is the weight a first-come fill cannot take: at
-    900 MiB that left 218 MiB of the budget idle and streamed the whole head every token,
-    where the same budget holds the head plus the widest layer matrices and streams 42 MiB.
-    Measured over the 169-projection pass on the 0.5B container: 366 ms a pass in pass order
-    against 275 filled by size (283 and 185 ms at their best). A whole 9-token decode does
-    not separate the two on this host -- the ~90 ms lands inside its +/-200 ms of drift --
-    so the pass is where the effect is visible.
+    `sizes` optionally carries (id(packed weight), dense bytes) in pass order and, with
+    `head_key`, fixes what a fill keeps: the head first, because the pass reaches it last
+    and a first-come fill therefore never has room for it, then a prefix of the layer
+    weights sized to what the budget has left, and nothing else. Without sizes the fill
+    stays first-come and a weight is kept while there is room for it.
     """
     global _WORKING_SET_BYTES, _PINNED
     _WORKING_SET_BYTES = max(0, int(total_bytes))
@@ -125,9 +122,17 @@ def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None) -> Non
         return
     limit = cache_limit_bytes()
     pinned, held = set(), 0
-    for key, dense_bytes in sorted(sizes, key=lambda item: -item[1]):
+    if head_key is not None:
+        # A weight that cannot fit the budget on its own is never pinned, head or not.
+        head_half = next((max(0, int(size)) // 2 for key, size in sizes if key == head_key), 0)
+        if head_half <= limit:
+            pinned.add(head_key)
+            held = head_half
+    for key, dense_bytes in sizes:
+        if key in pinned:
+            continue
         half = max(0, int(dense_bytes)) // 2
-        if held + half <= limit:
+        if half <= limit and held + half <= limit:
             pinned.add(key)
             held += half
     _PINNED = pinned
@@ -363,6 +368,13 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # on the 1884 MiB set at 1364 and 1300 MiB: 942 MiB in fp16, 169 of 169 weights
         # resident, one pass 154 and 142 ms against 131 fully resident (1.09-1.17x), where
         # the rule this replaces streamed 168 weights and took 678 ms (5.2x).
+        #
+        # The tier is not bit-identical to the fp32 copy and must not be read as such: one
+        # decode step of the 0.5B container with every weight at this dtype moves the
+        # logits by up to 0.594 against the fp32 cached run (mean 0.126, logits sd 2.82),
+        # top-1 unchanged and top-5 reordered. Anything comparing across this dtype
+        # compares within a tolerance -- rtol 1e-3, atol 5e-3 in tests/test_kernels_torch
+        # at row widths up to 256 -- and never for equality.
         dtype = torch.float16
     # Whatever is kept has to fit at all: the half copy when the preferred one is larger
     # than the whole budget, and nothing when even that is. With no recorded footprint this
