@@ -36,7 +36,6 @@ def _fused_w4a16_gemv_hdsq_kernel(
     HAS_OUTLIERS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    MARLIN_LAYOUT: tl.constexpr = False,
     IS_BF16: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
@@ -75,28 +74,17 @@ def _fused_w4a16_gemv_hdsq_kernel(
 
         # Load activation vector elements
         offs_k_byte = tl.arange(0, BLOCK_K // 2)
-        if MARLIN_LAYOUT:
-            # Marlin layout: 0..15 in low nibbles, 16..31 in high nibbles per 16-byte block
-            g_idx = offs_k_byte // 16
-            rem_idx = offs_k_byte % 16
-            k_low = k_start + g_idx * 32 + rem_idx
-            k_high = k_low + 16
+        # Marlin layout: 0..15 in low nibbles, 16..31 in high nibbles per 16-byte block
+        g_idx = offs_k_byte // 16
+        rem_idx = offs_k_byte % 16
+        k_low = k_start + g_idx * 32 + rem_idx
+        k_high = k_low + 16
 
-            x_low = tl.load(x_ptr + k_low * stride_xk, mask=k_low < K, other=0.0).to(tl.float32)
-            x_high = tl.load(x_ptr + k_high * stride_xk, mask=k_high < K, other=0.0).to(tl.float32)
+        x_low = tl.load(x_ptr + k_low * stride_xk, mask=k_low < K, other=0.0).to(tl.float32)
+        x_high = tl.load(x_ptr + k_high * stride_xk, mask=k_high < K, other=0.0).to(tl.float32)
 
-            acc += tl.sum(w_low * x_low[None, :], axis=1)
-            acc += tl.sum(w_high * x_high[None, :], axis=1)
-        else:
-            # Even-Odd layout: 2k in low nibble, 2k+1 in high nibble
-            offs_even = k_start + offs_k_byte * 2
-            offs_odd = offs_even + 1
-            x_even = tl.load(x_ptr + offs_even * stride_xk, mask=offs_even < K, other=0.0).to(tl.float32)
-            x_odd  = tl.load(x_ptr + offs_odd * stride_xk,  mask=offs_odd < K,  other=0.0).to(tl.float32)
-
-            acc += tl.sum(w_low * x_even[None, :], axis=1)
-            acc += tl.sum(w_high * x_odd[None, :], axis=1)
-
+        acc += tl.sum(w_low * x_low[None, :], axis=1)
+        acc += tl.sum(w_high * x_high[None, :], axis=1)
 
     # 2. IN-KERNEL LOSSLESS FP16 OUTLIER ACCUMULATION (HDSQ-Ultra)
     if HAS_OUTLIERS:
@@ -174,7 +162,6 @@ def fused_w4a16_gemv_hdsq(
         NUM_OUTLIERS=num_outliers,
         HAS_BIAS=has_bias,
         HAS_OUTLIERS=has_outliers,
-        MARLIN_LAYOUT=marlin_layout,
         IS_BF16=(x.dtype == torch.bfloat16),
     )
 
@@ -211,7 +198,6 @@ def _batched_w4a16_gemm_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
-    MARLIN_LAYOUT: tl.constexpr = False,
     IS_BF16: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
@@ -259,44 +245,25 @@ def _batched_w4a16_gemm_kernel(
             w_low = ((low - z_exp) * s_exp).to(tl.float16)
             w_high = ((high - z_exp) * s_exp).to(tl.float16)
 
-        if MARLIN_LAYOUT:
-            g_idx = offs_k_byte // 16
-            rem_idx = offs_k_byte % 16
-            k_low = k_start + g_idx * 32 + rem_idx
-            k_high = k_low + 16
+        g_idx = offs_k_byte // 16
+        rem_idx = offs_k_byte % 16
+        k_low = k_start + g_idx * 32 + rem_idx
+        k_high = k_low + 16
 
-            ptr_a_low = a_ptr + (offs_am[:, None] * stride_am + k_low[None, :] * stride_ak)
-            ptr_a_high = a_ptr + (offs_am[:, None] * stride_am + k_high[None, :] * stride_ak)
-            mask_a_low = (offs_am[:, None] < M) & (k_low[None, :] < K)
-            mask_a_high = (offs_am[:, None] < M) & (k_high[None, :] < K)
+        ptr_a_low = a_ptr + (offs_am[:, None] * stride_am + k_low[None, :] * stride_ak)
+        ptr_a_high = a_ptr + (offs_am[:, None] * stride_am + k_high[None, :] * stride_ak)
+        mask_a_low = (offs_am[:, None] < M) & (k_low[None, :] < K)
+        mask_a_high = (offs_am[:, None] < M) & (k_high[None, :] < K)
 
-            if IS_BF16:
-                a_low = tl.load(ptr_a_low, mask=mask_a_low, other=0.0).to(tl.bfloat16)
-                a_high = tl.load(ptr_a_high, mask=mask_a_high, other=0.0).to(tl.bfloat16)
-            else:
-                a_low = tl.load(ptr_a_low, mask=mask_a_low, other=0.0).to(tl.float16)
-                a_high = tl.load(ptr_a_high, mask=mask_a_high, other=0.0).to(tl.float16)
-
-            acc += tl.dot(a_low, w_low)
-            acc += tl.dot(a_high, w_high)
+        if IS_BF16:
+            a_low = tl.load(ptr_a_low, mask=mask_a_low, other=0.0).to(tl.bfloat16)
+            a_high = tl.load(ptr_a_high, mask=mask_a_high, other=0.0).to(tl.bfloat16)
         else:
-            k_even = k_start + offs_k_byte * 2
-            k_odd  = k_even + 1
+            a_low = tl.load(ptr_a_low, mask=mask_a_low, other=0.0).to(tl.float16)
+            a_high = tl.load(ptr_a_high, mask=mask_a_high, other=0.0).to(tl.float16)
 
-            ptr_a_even = a_ptr + (offs_am[:, None] * stride_am + k_even[None, :] * stride_ak)
-            ptr_a_odd  = a_ptr + (offs_am[:, None] * stride_am + k_odd[None, :] * stride_ak)
-            mask_a_even = (offs_am[:, None] < M) & (k_even[None, :] < K)
-            mask_a_odd  = (offs_am[:, None] < M) & (k_odd[None, :] < K)
-
-            if IS_BF16:
-                a_even = tl.load(ptr_a_even, mask=mask_a_even, other=0.0).to(tl.bfloat16)
-                a_odd  = tl.load(ptr_a_odd,  mask=mask_a_odd,  other=0.0).to(tl.bfloat16)
-            else:
-                a_even = tl.load(ptr_a_even, mask=mask_a_even, other=0.0).to(tl.float16)
-                a_odd  = tl.load(ptr_a_odd,  mask=mask_a_odd,  other=0.0).to(tl.float16)
-
-            acc += tl.dot(a_even, w_low)
-            acc += tl.dot(a_odd, w_high)
+        acc += tl.dot(a_low, w_low)
+        acc += tl.dot(a_high, w_high)
 
     if HAS_OUTLIERS:
         BLOCK_OUT: tl.constexpr = 32
@@ -379,7 +346,6 @@ def batched_w4a16_gemm(
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
         GROUP_M=GROUP_M,
-        MARLIN_LAYOUT=marlin_layout,
         IS_BF16=is_bf16,
         num_warps=4,
         num_stages=2
