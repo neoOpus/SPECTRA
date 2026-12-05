@@ -4,7 +4,7 @@
     python -m spectra.bench --model ... --tokens 24 --profile
     python -m spectra.bench --model ... --tokens 20 --ops
     python -m spectra.bench --model ... --tokens 12 --repeat 3 --json ledger.json
-    python -m spectra.bench --model ... --tokens 12 --interleave sampling --repeat 3
+    python -m spectra.bench --model ... --tokens 12 --ab cache_mb=1400 --ab cache_mb=1
 
 Timings wrap the engine's own call sites (model_forward_step, the weight
 projection, sampling penalties, sample_token, tokenizer.decode), so no engine
@@ -21,11 +21,11 @@ Python time: a CPU profiler records operator events and never sees the
 interpreter.
 
 --repeat runs the generation N times and reports medians, because this host
-drifts 12-40% between minutes. --interleave samples alternates the two sampler
-implementations round by round so whole-machine drift hits both equally, and
-reports the per-round ratio rather than two independent medians. --json appends
-this run's numbers, the step attribution and the machine load at the time to a
-ledger file, so a later run can be compared against the conditions it ran in.
+drifts 12-40% between minutes. --ab alternates two configurations round by round
+so whole-machine drift hits both arms equally, and reports the per-round ratio
+rather than the difference of two medians. --json appends this run's numbers, the
+step attribution and the machine load at the time to a ledger file, so a later run
+can be compared against the conditions it ran in.
 """
 
 import argparse
@@ -866,34 +866,6 @@ def context_curve(engine, lengths=CONTEXT_LENGTHS, reps=5):
 # interleaved A/B and the JSON ledger
 # ---------------------------------------------------------------------------
 
-SAMPLING_CALLS = 10
-
-
-def legacy_sample_token(logits, temperature=1.0, top_p=0.95, top_k=50):
-    """The sampler as it was before 32516a0: sorted and softmaxed over the whole
-    vocabulary. Kept as the A/B baseline; the engine does not use it."""
-    if temperature <= 0.0:
-        return logits.argmax(dim=-1, keepdim=True)
-    scaled = (logits / max(0.01, temperature)).clone()
-    if 0 < top_k < scaled.shape[-1]:
-        v, _ = torch.topk(scaled, min(top_k, scaled.shape[-1]), dim=-1)
-        scaled = torch.where(scaled < v[..., [-1]],
-                             torch.tensor(float("-inf"), device=scaled.device,
-                                          dtype=scaled.dtype), scaled)
-    if top_p < 1.0:
-        sorted_logits, sorted_indices = torch.sort(scaled, descending=True, dim=-1)
-        cum_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-        remove_mask = cum_probs > top_p
-        remove_mask[..., 1:] = remove_mask[..., :-1].clone()
-        remove_mask[..., 0] = False
-        sorted_logits[remove_mask] = float("-inf")
-        scaled = sorted_logits.scatter(dim=-1, index=sorted_indices, src=sorted_logits)
-    probs = torch.softmax(scaled, dim=-1)
-    if torch.isnan(probs).any():
-        return logits.argmax(dim=-1, keepdim=True)
-    return torch.multinomial(probs, num_samples=1)
-
-
 AB_KEYS = ("cache_mb", "dense")
 AB_DTYPES = {"fp16": torch.float16, "fp32": torch.float32}
 
@@ -975,79 +947,15 @@ def config_ab(engine, specs, rounds, tokens, warmup, prompt):
     return samples
 
 
-def sampling_ab(engine, rounds=3, prompt_tokens=128):
-    """Alternate the two samplers round by round, on one real logits row.
-
-    Whole-machine drift hits whichever variant runs first in a round; reversing
-    the order each round cancels it, and the per-round ratio is the honest
-    number, not the difference of two medians taken minutes apart.
-    """
-    ids = engine.tokenizer(_prompt_for(engine.tokenizer, prompt_tokens)).input_ids
-    _, _, logits = _prefill_once(engine, ids)
-    logits = logits[:1]
-    variants = {"full-vocab (pre-32516a0)": legacy_sample_token,
-                "top-k (current)": engine.sample_token}
-    times = {name: [] for name in variants}
-    print(f"\n[ab] sampler on {logits.shape[-1]} logits, {SAMPLING_CALLS} calls per round,"
-          f" {max(1, rounds)} interleaved rounds")
-    for index in range(max(1, rounds)):
-        order = list(variants.items())
-        if index % 2:
-            order.reverse()  # swap which variant gets the colder half of the round
-        for name, fn in order:
-            for _ in range(2):  # warm the allocator, not timed
-                fn(logits, temperature=0.6, top_p=0.95, top_k=50)
-            start = time.perf_counter()
-            for _ in range(SAMPLING_CALLS):
-                fn(logits, temperature=0.6, top_p=0.95, top_k=50)
-            times[name].append((time.perf_counter() - start) / SAMPLING_CALLS * 1000)
-
-    print(f"  {'variant':<26} {'ms/call':>9}  rounds")
-    for name, samples in times.items():
-        print(f"  {name:<26} {median(samples):>9.2f}  {' '.join(f'{s:.1f}' for s in samples)}")
-    ratios = [b / a for a, b in zip(times["full-vocab (pre-32516a0)"], times["top-k (current)"])]
-    saved = median(times["full-vocab (pre-32516a0)"]) - median(times["top-k (current)"])
-    print(f"  top-k / full-vocab per round: {' '.join(f'{r:.2f}x' for r in ratios)}"
-          f" -- median {median(ratios):.2f}x, {saved:.1f} ms/call saved")
-    return times
-
-
 REGRESSION_PERCENT = 3.0
 
 
-def compare_ledger(path, records):
-    """Print this run beside the previous one, flagging anything past the threshold.
+def update_ledger(path, model, records):
+    """Append one run to the JSON ledger, printing it beside the previous run.
 
-    The flag is a hint, not a verdict: this host drifts 8-45% between runs minutes
-    apart, so only an interleaved --ab separates a change from the host.
+    The comparison is a hint, not a verdict: this host drifts 8-45% between runs
+    minutes apart, so only an interleaved --ab separates a change from the host.
     """
-    try:
-        with open(path, encoding="utf-8") as fp:
-            loaded = json.load(fp)
-    except (OSError, ValueError):
-        return
-    runs = loaded.get("runs") if isinstance(loaded, dict) else None
-    if not (isinstance(runs, list) and runs):
-        return
-    previous = runs[-1]
-    earlier = {(record.get("mode"), record.get("variant")): record
-               for record in previous.get("records", []) if isinstance(record, dict)}
-    print(f"\n[ledger] against the previous run ({previous.get('when', 'unknown')})")
-    for record in records:
-        was = earlier.get((record.get("mode"), record.get("variant")))
-        if not was:
-            continue
-        for key in ("ms_per_token", "floor_ms", "first_token_ms"):
-            if key in record and key in was and was[key]:
-                change = (record[key] - was[key]) / was[key] * 100
-                flag = "  REGRESSION" if change > REGRESSION_PERCENT else ""
-                print(f"  {record['mode']:<10} {key:<15} {was[key]:>9.1f} -> {record[key]:>9.1f}"
-                      f" ({change:+.1f}%){flag}")
-    print(f"  slower by more than {REGRESSION_PERCENT:.0f}% is flagged as a regression")
-
-
-def write_ledger(path, model, records):
-    """Append one run's records to a JSON ledger, keeping the earlier runs."""
     ledger = {"schema": "spectra-bench/1", "runs": []}
     if os.path.exists(path):
         try:
@@ -1057,15 +965,32 @@ def write_ledger(path, model, records):
                 ledger = loaded
         except (OSError, ValueError):
             print(f"[ledger] {path} is unreadable, starting a new ledger")
-    ledger["runs"].append({"when": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                           "model": model,
-                           "argv": sys.argv[1:],
-                           "records": records})
+    runs = ledger["runs"]
+    if runs:
+        previous = runs[-1]
+        earlier = {(record.get("mode"), record.get("variant")): record
+                   for record in previous.get("records", []) if isinstance(record, dict)}
+        print(f"\n[ledger] against the previous run ({previous.get('when', 'unknown')})")
+        for record in records:
+            was = earlier.get((record.get("mode"), record.get("variant")))
+            if not was:
+                continue
+            for key in ("ms_per_token", "floor_ms", "first_token_ms"):
+                if key in record and key in was and was[key]:
+                    change = (record[key] - was[key]) / was[key] * 100
+                    flag = "  REGRESSION" if change > REGRESSION_PERCENT else ""
+                    print(f"  {record['mode']:<10} {key:<15} {was[key]:>9.1f} -> "
+                          f"{record[key]:>9.1f} ({change:+.1f}%){flag}")
+        print(f"  slower by more than {REGRESSION_PERCENT:.0f}% is flagged as a regression")
+    runs.append({"when": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                 "model": model,
+                 "argv": sys.argv[1:],
+                 "records": records})
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(ledger, fp, indent=2)
         fp.write("\n")
     print(f"\n[ledger] {len(records)} record(s) appended to {path}"
-          f" ({len(ledger['runs'])} run(s) in the file)")
+          f" ({len(runs)} run(s) in the file)")
 
 
 def scaling(tokenizer):
@@ -1095,8 +1020,6 @@ def main():
                     help="report where the first token's time goes, by prompt length")
     ap.add_argument("--repeat", type=int, default=1,
                     help="run the generation N times and report medians")
-    ap.add_argument("--interleave", choices=("none", "sampling"), default="none",
-                    help="alternate two variants round by round so drift hits both")
     ap.add_argument("--ab", action="append", metavar="KEY=VALUE",
                     help="a configuration to alternate against the other one (give it twice), "
                          "keys: cache_mb=960, dense=fp16")
@@ -1135,14 +1058,11 @@ def main():
 
         # Report the unprofiled passes now, before the profiled one, so the quotable
         # ms/token is never read off a step the profiler inflated.
-        measured = []
-        for run in runs:
-            steps_ = max(1, run.last.get("generated_count", args.tokens) - 1)
-            measured.append((steps_, max(run.wall - run.first_at, 1e-6) / steps_ * 1000,
-                             run.first_at * 1000))
-        steps = measured[-1][0]
-        per_token = [entry[1] for entry in measured]
-        first_tokens = [entry[2] for entry in measured]
+        counts = [max(1, run.last.get("generated_count", args.tokens) - 1) for run in runs]
+        per_token = [max(run.wall - run.first_at, 1e-6) / count * 1000
+                     for run, count in zip(runs, counts)]
+        first_tokens = [run.first_at * 1000 for run in runs]
+        steps = counts[-1]
         baseline_ms = median(per_token)
         if len(runs) > 1:
             print(f"\n[bench] {len(runs)} repetitions, ms/token: "
@@ -1153,7 +1073,7 @@ def main():
                   f"({min(first_tokens):.0f}-{max(first_tokens):.0f})")
         else:
             print(f"\n[bench] prefill+first token {first_tokens[0]:.0f} ms")
-        stats = median_stats(snapshots) if len(snapshots) > 1 else STATS
+        stats = median_stats(snapshots)
         report(steps, baseline_ms / 1000 * steps, sampling, stats)
         floor = report_floor(engine, baseline_ms)
         record = {
@@ -1205,14 +1125,6 @@ def main():
             or CONTEXT_LENGTHS
         records.append({"mode": "context", "rows": context_curve(engine, lengths=lengths),
                         "load": machine_load()})
-    if args.interleave == "sampling":
-        times = sampling_ab(engine, rounds=max(1, args.repeat))
-        ab_load = machine_load()
-        for name, samples in times.items():
-            records.append({"mode": "sampling", "variant": name,
-                            "ms_per_call": round(median(samples), 3),
-                            "rounds_ms": [round(value, 3) for value in samples],
-                            "load": ab_load})
     if args.ab:
         ab_times = config_ab(engine, args.ab, rounds=max(2, args.repeat), tokens=args.tokens,
                              warmup=args.warmup, prompt=args.prompt)
@@ -1223,8 +1135,7 @@ def main():
                             "load": machine_load()})
     scaling(engine.tokenizer)
     if args.json:
-        compare_ledger(args.json, records)
-        write_ledger(args.json, args.model, records)
+        update_ledger(args.json, args.model, records)
 
     if profiler:
         print("\n[bench] cProfile top by tottime")
