@@ -36,10 +36,11 @@ GROUP_SIZE = 32
 #
 # The dense copy the cache prefers. It is not always the copy it keeps: half precision
 # halves what the cache holds and the write that builds it, and on this CPU it is also
-# slower to project -- the 169-projection decode pass takes 114 ms against 94 as fp32 (124
-# against 98 through F.linear), the 151936 x 896 head 28.2 against 19.9 -- so it is the
-# fallback for a weight whose fp32 copy cannot stay resident, not the store. _dense_weight
-# picks per weight, and the loader budgets the working set in these bytes.
+# slower to project -- over the 169-projection decode pass it takes 145 ms against 114 as
+# fp32, in an alternating nine-round A/B where 8 of the 9 rounds were slower in fp16
+# (1.27x), and the 151936 x 896 head 29 against 24 (1.18x) -- so it is the fallback for a
+# weight whose fp32 copy cannot stay resident, not the store. _dense_weight picks per
+# weight, and the loader budgets the working set in these bytes.
 _DENSE_DTYPE = torch.float32
 
 # The budget follows the machine instead of a fixed 8 GiB, which was both too
@@ -363,8 +364,9 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     if known and not fits:
         # Half the bytes keep every weight resident, which is what makes this state worth
         # having, and pack twice the weights into the budget a fill has to spend. The half
-        # GEMV is the slower one -- 114 ms against 94 over the 169 projections, 28.2 against
-        # 19.9 for the head -- and that is the price of holding a set fp32 cannot. Measured
+        # GEMV is the slower one -- 145 ms against 114 over the 169 projections in an
+        # alternating nine-round A/B, 8 rounds of 9 slower in fp16 (1.27x), and 29 against
+        # 24 for the head -- and that is the price of holding a set fp32 cannot. Measured
         # on the 1884 MiB set at 1364 and 1300 MiB: 942 MiB in fp16, 169 of 169 weights
         # resident, one pass 154 and 142 ms against 131 fully resident (1.09-1.17x), where
         # the rule this replaces streamed 168 weights and took 678 ms (5.2x).
@@ -477,9 +479,9 @@ def _project(a: torch.Tensor, packed_w: torch.Tensor, scales: torch.Tensor, zero
         # rate (a 4864x896 layer takes 49 ms at 64 rows, 8.8 ms as fp32), so prefill casts
         # that one copy up for the call. Over a 64-token prefill of the 0.5B model that is
         # 1595 ms against 1222 all-fp32, where the half GEMM path took 4337. Single-token
-        # decode keeps the copy's own dtype: a half copy projects slower (114 ms for the
-        # 169 projections against 94 as fp32), which is the price of keeping a set resident
-        # that the fp32 budget cannot hold.
+        # decode keeps the copy's own dtype: a half copy projects slower (145 ms for the
+        # 169 projections against 114 as fp32, 1.27x), which is the price of keeping a set
+        # resident that the fp32 budget cannot hold.
         weight = dense if single else dense.float()
         out = F.linear(x.to(weight.dtype), weight).float()
     if bias is not None:

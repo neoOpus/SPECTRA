@@ -1,11 +1,49 @@
+import ast
+import pathlib
 import unittest
+
 import torch
+
 from spectra.compressor import SpectraCompressor
-from spectra.kernels import fused_w4a16_gemv_hdsq, batched_w4a16_gemm
+
+KERNELS_SRC = pathlib.Path(__file__).resolve().parent.parent / "spectra" / "kernels.py"
+GPU_WRAPPERS = ("fused_w4a16_gemv_hdsq", "batched_w4a16_gemm")
+
+try:
+    from spectra.kernels import batched_w4a16_gemm, fused_w4a16_gemv_hdsq
+except ImportError:  # triton ships only with the GPU path
+    batched_w4a16_gemm = fused_w4a16_gemv_hdsq = None
+
+
+class TestKernelSignature(unittest.TestCase):
+    """Runs on any host: spectra.kernels needs triton, so the source is parsed instead."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.source = KERNELS_SRC.read_text(encoding="utf-8")
+        cls.tree = ast.parse(cls.source)
+
+    def test_wrappers_do_not_carry_marlin_layout(self):
+        defs = {n.name: n for n in ast.walk(self.tree) if isinstance(n, ast.FunctionDef)}
+        for name in GPU_WRAPPERS:
+            node = defs[name]
+            args = [a.arg for a in node.args.args + node.args.kwonlyargs]
+            self.assertNotIn("marlin_layout", args, f"{name} still declares marlin_layout")
+            used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+            used |= {k.arg for k in ast.walk(node) if isinstance(k, ast.keyword) and k.arg}
+            self.assertNotIn("marlin_layout", used, f"{name} still passes marlin_layout")
+
+    def test_marlin_layout_is_not_a_kernel_knob(self):
+        # Containers are marlin-packed (SpectraCompressor._quantize_chunk_group32), so the
+        # kernels read that layout unconditionally; there is no second layout to select.
+        self.assertNotIn("MARLIN_LAYOUT", self.source)
+
 
 class TestSpectraKernels(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if fused_w4a16_gemv_hdsq is None:
+            raise unittest.SkipTest("triton is not installed")
         if not torch.cuda.is_available():
             raise unittest.SkipTest("CUDA is not available for Triton kernel testing")
 
@@ -28,6 +66,8 @@ class TestSpectraKernels(unittest.TestCase):
         z_c[:, 1::2] = (pz >> 4) & 0x0F
         z_c = z_c[:, :K // 32]
 
+        # Reference unpack in the layout the compressor writes: weights 0..15 of a group in
+        # the low nibbles, 16..31 in the high nibbles.
         low = (packed_w & 0x0F).float()
         high = ((packed_w >> 4) & 0x0F).float()
         low_grp = low.reshape(N, K // 32, 16)
