@@ -47,6 +47,19 @@ try:
 except ImportError:  # the ledger then records less, and says so
     psutil = None
 
+# `python spectra/bench.py` puts this package's own directory on sys.path[0], where
+# `import spectra` does not resolve at all and `import kernels` -- a name some lazy
+# import reaches for -- resolves to the Triton module beside this file and dies on the
+# missing wheel. Move the path entry to the project root instead of failing there; the
+# supported invocation stays the module form, which needs none of this.
+if not __package__:
+    _here = os.path.dirname(os.path.abspath(__file__))
+    _root = os.path.dirname(_here)
+    sys.path[:] = [p for p in sys.path
+                   if os.path.abspath(p or os.getcwd()) != _here]
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+
 import spectra.engine as E
 import spectra.kernels_torch as kt
 from spectra.orchestrator import Spectra
