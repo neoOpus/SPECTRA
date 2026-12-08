@@ -80,13 +80,17 @@ class CacheCase(unittest.TestCase):
 
     def setUp(self):
         self._env_backup = os.environ.pop("SPECTRA_DENSE_CACHE_MB", None)
+        self._pin_backup = os.environ.pop("SPECTRA_DENSE_PIN", None)
         self._clear()
 
     def tearDown(self):
         os.environ.pop("SPECTRA_DENSE_CACHE_MB", None)
+        os.environ.pop("SPECTRA_DENSE_PIN", None)
         self._clear()
         if self._env_backup is not None:
             os.environ["SPECTRA_DENSE_CACHE_MB"] = self._env_backup
+        if self._pin_backup is not None:
+            os.environ["SPECTRA_DENSE_PIN"] = self._pin_backup
 
     def _clear(self):
         kt._CACHE.clear()
@@ -98,6 +102,9 @@ class CacheCase(unittest.TestCase):
         kt._PACKED_BYTES = None
         kt._WORKING_SET_BYTES = None
         kt._PINNED = None
+        kt._PLAN_SIZES = None
+        kt._PLAN_HEAD = None
+        kt._PLAN_KEY = None
 
     def use_cache_mb(self, mb):
         """Budget the cache at `mb` megabytes, as the env override does."""

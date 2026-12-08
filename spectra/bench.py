@@ -277,26 +277,6 @@ def report(steps, decode_s, sampling, stats=None):
     print(f"  {'unaccounted (loop, yield)':<26} {idle:>9.2f} {'':>12} {idle / per_token * 100:>6.1f}%")
 
 
-def dispatch_cost():
-    """Cost of one aten call from Python on this host, measured not assumed."""
-    x = torch.ones(896, dtype=torch.float32)
-    cases = {
-        "view(1,-1)": lambda: x.view(1, -1),
-        "to(float32)": lambda: x.to(torch.float32),
-        "copy_(self)": lambda: x.copy_(x),
-        "add_(0)": lambda: x.add_(0),
-    }
-    reps = 20000
-    print("\n[ops] aten call cost from Python (unprofiled, one call each"
-          ", nothing else):")
-    for name, fn in cases.items():
-        for _ in range(2000):
-            fn()
-        start = time.perf_counter()
-        for _ in range(reps):
-            fn()
-        print(f"  {name:<16} {(time.perf_counter() - start) / reps * 1e6:>6.2f} us/call")
-
 
 def python_split(profiler, steps):
     """cProfile tottime per step, grouped by where the code lives.
@@ -426,87 +406,6 @@ def _mib(mods, dense):
     """MiB the given modules' resident copies hold."""
     return sum(dense[id(m)].numel() * dense[id(m)].element_size() for m in mods) / 1024 ** 2
 
-
-def projection_floor(engine, rounds=11):
-    """Time the same GEMVs a decode step runs, with and without module glue.
-
-    Profiler-free, so the numbers are comparable with the benchmark's own
-    ms/token: the difference between the two rows is what SpectraFusedLinear's
-    cache lookup, outlier add and dtype casts cost per call. Rounds are
-    interleaved, reported as minimum and median, and the whole pass is timed in
-    the same rotation so every row has a control beside it.
-    """
-    all_mods, dense = _floor_inputs(engine)
-    if not all_mods:
-        return
-    # A streamed weight has no dense copy to time against, so it cannot join the
-    # GEMV floor; F.linear would be handed None otherwise.
-    mods = [m for m in all_mods if dense[id(m)] is not None]
-    streamed = len(all_mods) - len(mods)
-    if not mods:
-        print(f"\n[ops] all {streamed} projections streamed at this budget; "
-              "no cached GEMV floor to measure")
-        return
-    x = torch.zeros(1, max(m.in_features for m in mods), dtype=torch.float32)
-
-    def gemv(m):
-        # A weight cached in half precision fits the budget but needs a matching
-        # activation dtype; the module does the same cast.
-        copy = dense[id(m)]
-        return F.linear(x[:, :m.in_features].to(copy.dtype), copy)
-
-    def timed(fn):
-        start = time.perf_counter()
-        fn()
-        return time.perf_counter() - start
-
-    shapes = {}
-    for m in mods:
-        shapes.setdefault((m.in_features, m.out_features), []).append(m)
-    groups = sorted(shapes.items(),
-                    key=lambda kv: -sum(m.out_features * m.in_features for m in kv[1]))
-    weight_mb = _mib(mods, dense)
-
-    # Every variant is timed in the same rotation, the whole pass first, so host drift
-    # lands on all of them and the pass is a control for each row: a shape read alone on
-    # a cold page once reported 74 ms where it settles at 27. One warmup rotation fills
-    # the thread pool and touches every page before anything is recorded; the reported
-    # minimum says how clean a round can be, the median what an ordinary one costs.
-    plan = [("F.linear on cached dense weights", lambda: [gemv(m) for m in mods],
-             len(mods), weight_mb),
-            ("SpectraFusedLinear.forward (glue)",
-             lambda: [m.forward(x[:, :m.in_features]) for m in mods], len(mods), weight_mb)]
-    plan += [(f"{shape[0]} x {shape[1]}", lambda g=group: [gemv(m) for m in g],
-              len(group), _mib(group, dense)) for shape, group in groups]
-    for _, fn, _, _ in plan:
-        timed(fn)
-    samples = [[] for _ in plan]
-    for _ in range(rounds):
-        for slot, (_, fn, _, _) in enumerate(plan):
-            samples[slot].append(timed(fn))
-    measured = [(min(values) * 1000, median(values) * 1000) for values in samples]
-    (flat_min, flat_med), (glue_min, glue_med) = measured[0], measured[1]
-
-    print(f"\n[ops] {len(all_mods)} projections per step ({rounds} interleaved rounds after "
-          f"a warmup pass, unprofiled, {streamed} streamed, {weight_mb:.0f} MiB dense)")
-    print(f"  {'variant':<34} {'calls':>5} {'MiB':>6} {'min ms':>8} {'med ms':>8} {'GiB/s':>7}")
-    for slot in (0, 1):
-        label, _, calls, mib = plan[slot]
-        lo, mid = measured[slot]
-        print(f"  {label:<34} {calls:>5} {mib:>6.0f} {lo:>8.1f} {mid:>8.1f} "
-              f"{mib / 1024 / (mid / 1000):>7.1f}")
-    print(f"  {'  glue per call':<34} {'':>5} {'':>6} "
-          f"{(glue_min - flat_min) / len(mods) * 1000:>8.0f} "
-          f"{(glue_med - flat_med) / len(mods) * 1000:>8.0f}  us")
-
-    print(f"\n[ops] same GEMVs by shape, timed in the same rotation ({rounds} rounds, "
-          f"whole pass {flat_med:.1f} ms median)")
-    print(f"  {'in x out':<14} {'calls':>5} {'MiB':>6} {'min ms':>8} {'med ms':>8} {'GiB/s':>7}")
-    for slot in sorted(range(2, len(plan)), key=lambda i: -measured[i][1]):
-        label, _, calls, mib = plan[slot]
-        lo, mid = measured[slot]
-        print(f"  {label:<14} {calls:>5} {mib:>6.0f} {lo:>8.1f} {mid:>8.1f} "
-              f"{mib / 1024 / (mid / 1000):>7.1f}")
 
 
 # ---------------------------------------------------------------------------
@@ -737,16 +636,7 @@ def _one_step(engine, past, position):
 
 def _step_at(engine, ids, reps=3):
     """Prefill `ids`, then time `reps` decode steps from that position on."""
-    rows = torch.tensor([ids], dtype=torch.int64, device=engine.target_device)
-    cache = engine.get_optimal_cache(len(ids) + 8, batch_size=1)
-    with torch.no_grad():
-        _, past, _ = engine._prefill_forward(
-            rows, cache,
-            cache_position=torch.arange(0, len(ids), device=engine.target_device,
-                                        dtype=torch.int64),
-            attention_mask=torch.ones_like(rows),
-            position_ids=torch.arange(len(ids), device=engine.target_device,
-                                      dtype=torch.int64).unsqueeze(0))
+    _, past, _ = _prefill_once(engine, ids)
     times = []
     for index in range(reps):
         start = time.perf_counter()
@@ -866,12 +756,12 @@ def context_curve(engine, lengths=CONTEXT_LENGTHS, reps=5):
 # interleaved A/B and the JSON ledger
 # ---------------------------------------------------------------------------
 
-AB_KEYS = ("cache_mb", "dense")
+AB_KEYS = ("cache_mb", "dense", "pin")
 AB_DTYPES = {"fp16": torch.float16, "fp32": torch.float32}
 
 
 def parse_config(spec):
-    """`cache_mb=960` and `dense=fp16`: the knobs that change what a step reads."""
+    """`cache_mb=960`, `dense=fp16`, `pin=pass`: the knobs that change what a step reads."""
     config = {}
     for part in spec.replace(",", " ").split():
         key, _, value = part.partition("=")
@@ -880,6 +770,8 @@ def parse_config(spec):
             raise SystemExit(f"--ab: unknown key {key!r}; keys are {', '.join(AB_KEYS)}")
         if key == "dense" and value not in AB_DTYPES:
             raise SystemExit(f"--ab: dense must be one of {', '.join(AB_DTYPES)}")
+        if key == "pin" and value not in kt._PIN_MODES:
+            raise SystemExit(f"--ab: pin must be one of {', '.join(kt._PIN_MODES)}")
         config[key] = value
     return config
 
@@ -892,6 +784,12 @@ def apply_config(config):
         kt._CACHE_SOURCE = None
     if "dense" in config:
         kt._DENSE_DTYPE = AB_DTYPES[config["dense"]]
+    if "pin" in config:
+        os.environ["SPECTRA_DENSE_PIN"] = config["pin"]
+    # The plan is derived from the budget and the policy, so clearing the memo is all a
+    # switch needs here; set_dense_working_set keeps the sizes it is derived from.
+    kt._PINNED = None
+    kt._PLAN_KEY = None
     kt._CACHE.clear()
     kt._CACHE_BYTES = 0
     kt._MERGED.clear()
@@ -1022,7 +920,7 @@ def main():
                     help="run the generation N times and report medians")
     ap.add_argument("--ab", action="append", metavar="KEY=VALUE",
                     help="a configuration to alternate against the other one (give it twice), "
-                         "keys: cache_mb=960, dense=fp16")
+                         "keys: cache_mb=960, dense=fp16, pin=pass")
     ap.add_argument("--json", metavar="PATH",
                     help="append this run's numbers and machine load to a ledger file")
     ap.add_argument("--context", action="store_true",
@@ -1115,8 +1013,6 @@ def main():
     if ops_run is not None and ops_run.window_steps:
         report_ops(ops_prof, ops_run.window_steps, ops_run.window_s, baseline_ms,
                    window_stats=ops_run.window_stats, python_buckets=py_buckets)
-        dispatch_cost()
-        projection_floor(engine)
     if args.prefill:
         records.append({"mode": "prefill", "measurements": prefill_report(engine),
                         "load": machine_load()})
