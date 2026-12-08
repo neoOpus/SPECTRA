@@ -440,7 +440,14 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # logits by up to 0.594 against the fp32 cached run (mean 0.126, logits sd 2.82),
         # top-1 unchanged and top-5 reordered. Anything comparing across this dtype
         # compares within a tolerance -- rtol 1e-3, atol 5e-3 in tests/test_kernels_torch
-        # at row widths up to 256 -- and never for equality.
+        # at row widths up to 256 -- and never for equality. That tolerance is a
+        # unit-scale one and does not reach head width, where an fp16 GEMM rounds its own
+        # output: a head-wide logit moves by up to one fp16 spacing, 0.0625 at this
+        # container's |logit| of ~65. No wider accumulator is spent on it -- an fp32
+        # output needs an fp32 GEMM and twice the bytes this tier exists to halve, and the
+        # cached-versus-streamed gap survives either. The end-to-end delta is pinned in
+        # ulps of the output instead, by the head case in
+        # test_the_half_precision_head_stays_within_one_ulp_of_the_fp32_logits.
         dtype = torch.float16
     # Whatever is kept has to fit at all: the half copy when the preferred one is larger
     # than the whole budget, and nothing when even that is. With no recorded footprint this

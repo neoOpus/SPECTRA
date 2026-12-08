@@ -321,6 +321,54 @@ class TestDenseCache(CacheCase):
                     self.assertIs(dense.dtype, wanted)
                     self.assert_cached_bytes(rows * 256 * 2)
 
+    def test_the_half_precision_head_stays_within_one_ulp_of_the_fp32_logits(self):
+        # Unit tolerances cannot judge this case: REFERENCE_TOL is atol 5e-3 on rows 128-256
+        # wide, and a head-wide fp16 logit is rounded by up to one fp16 spacing -- 0.0625 at
+        # the 0.5B container's |logit| of ~65, which is what its fp16 head measures against
+        # the fp32 run. The tier is not given a wider accumulator for it: the rounding is the
+        # fp16 GEMM's own output (mm on half inputs returns half), an fp32 output would need
+        # an fp32 GEMM and twice the bytes this tier exists to halve, and the cached-versus-
+        # streamed ulp below survives either way. So the delta is pinned here, in ulps of the
+        # fp16 output, on a shape that reproduces the regime: 4096 x 896 with a head's
+        # outlier columns puts the largest logit at 81, one fp16 ulp at 0.0625, and the two
+        # fp16 paths 0.41 ulp and 0.70 ulp from fp32 and from each other.
+        rows, cols = 4096, 896
+        torch.manual_seed(7)
+        packed, scales, zeros = _compressor_shaped(rows, cols, (3, 41, 500), scale=0.125)
+        outlier_idx = torch.tensor([3, 41, 500])
+        outlier_w = torch.randn(rows, 3)
+        x = torch.randn(1, cols)
+        set_bytes = rows * cols * 4
+
+        def logits(cache_mb):
+            self.use_cache_mb(cache_mb)
+            kt.set_dense_working_set(set_bytes)
+            return kt.fused_w4a16_gemv_hdsq(x, packed, scales, zeros,
+                                            outlier_idx=outlier_idx, outlier_w=outlier_w)
+
+        # A megabyte per stream block, so the streamed arm really splits the head up.
+        with mock.patch.object(kt, "_STREAM_BLOCK_BYTES", 1024 ** 2):
+            fp32 = logits(16)                  # the 14 MiB set whole, as fp32
+            self.assertIs(kt._CACHE[id(packed)][2].dtype, torch.float32, "fp32 tier")
+            half = logits(8)                   # the whole set as fp16
+            self.assertIs(kt._CACHE[id(packed)][2].dtype, torch.float16, "half tier")
+            streamed = logits(1)               # under half the set: fill and stream
+            self.assertNotIn(id(packed), kt._CACHE, "the streamed arm keeps nothing")
+
+        as_half = fp32.half()
+        one_ulp = (torch.nextafter(as_half, torch.tensor(float("inf"))) - as_half).float()
+        for name, arm in (("cached fp16", half), ("streamed fp16", streamed)):
+            moved = (arm - fp32).abs().max().item()
+            self.assertLessEqual(moved, one_ulp.max().item(),
+                                 f"{name} moved more than one fp16 ulp from fp32")
+            self.assertGreater(moved, REFERENCE_TOL["atol"],
+                               f"{name} is inside REFERENCE_TOL, so nothing guards this case")
+        self.assertLessEqual((streamed - half).abs().max().item(), one_ulp.max().item(),
+                             "the two fp16 paths differ by rounding order, not by tier")
+        self.assertEqual(half.argmax().item(), fp32.argmax().item(), "fp16 top-1 must match")
+        self.assertEqual(streamed.argmax().item(), fp32.argmax().item(), "streamed top-1 too")
+
+
     def test_a_set_too_large_for_the_cache_fills_the_budget_from_the_front(self):
         # 1 MiB budget, 3.2 MiB of weights: neither dtype holds the set, so the budget goes
         # to the weights the pass reaches first and the rest streams, unbuilt. Measured at
