@@ -1,5 +1,4 @@
 import ast
-import inspect
 import pathlib
 import unittest
 
@@ -46,16 +45,9 @@ class TestKernelSignature(unittest.TestCase):
 class TestLayoutIsSingleSourced(unittest.TestCase):
     """Containers are marlin-packed, so nothing may offer a second layout to select."""
 
-    def test_engine_modules_do_not_take_a_layout_flag(self):
-        from spectra import engine
-
-        for cls in (engine.SpectraFusedLinear, engine.SpectraFusedEmbedding):
-            for fn in (cls.__init__, cls.set_weights):
-                names = list(inspect.signature(fn).parameters)
-                self.assertNotIn("marlin_layout", names,
-                                 f"{cls.__name__}.{fn.__name__} still declares marlin_layout")
-
     def test_the_engine_and_the_compressor_never_name_the_layout(self):
+        # A reinstated parameter, a metadata read or the manifest key all leave this name
+        # in one of the two files, so the four signatures need no separate check.
         for path in (ENGINE_SRC, COMPRESSOR_SRC):
             self.assertNotIn("marlin_layout", path.read_text(encoding="utf-8"),
                              f"{path.name} still names the layout as a choice")
