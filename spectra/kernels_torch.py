@@ -60,6 +60,12 @@ _PACKED_BYTES: Optional[int] = None
 _CACHE_LIMIT: Optional[int] = None
 # Which of those two produced _CACHE_LIMIT, for the log line and the load check.
 _CACHE_SOURCE: Optional[str] = None
+# The output head's dense bytes, from the container index and before the budget is
+# first resolved: the budget is floored at half of it, so the weight every token
+# reads can be kept at half even on a host with no room for the whole set at the
+# preferred dtype. Zero means the loader named no head, and then the free-RAM probe
+# decides alone.
+_HEAD_BYTES = 0
 # Row blocks are dequantized within about this many bytes, so the staging
 # buffer stays small and cache-resident no matter how big the matrix is.
 _BLOCK_BYTES = 16 * 1024 ** 2
@@ -220,20 +226,39 @@ def set_packed_footprint(total_bytes: int) -> None:
         _PACKED_BYTES = max(0, int(total_bytes))
 
 
+def set_head_footprint(total_bytes: int) -> None:
+    """Record the output head's dense bytes, before the budget is first resolved.
+
+    The budget is floored at half of it: the head is the one weight every token
+    reads, and a budget too small for even its half copy leaves it unpacked on every
+    use -- 227-318 ms against 25-33 ms cached for the 151936 x 896 head. Like the
+    packed footprint, it is one figure for the whole run.
+    """
+    global _HEAD_BYTES
+    if _CACHE_LIMIT is None:
+        _HEAD_BYTES = max(0, int(total_bytes))
+
+
 def reserved_bytes() -> int:
     """What the budget holds back: activations, KV cache, staging, packed weights."""
     return _WORKING_RESERVE_BYTES + (_PACKED_BYTES or 0)
 
 
 def cache_limit_bytes() -> int:
-    """Byte budget for the dense copies, resolved once from the RAM free at load."""
+    """Byte budget for the dense copies, resolved once from the RAM free at load.
+
+    Floored at the head's half copy when the RAM probe leaves less than that: the
+    probe is taken while the weights are still being streamed in, so a host that is
+    merely busy should still keep the head rather than stream its largest matrix.
+    SPECTRA_DENSE_CACHE_MB is used as given, floor included.
+    """
     global _CACHE_LIMIT, _CACHE_SOURCE
     if _CACHE_LIMIT is None:
         override = _cache_override()
         if override is not None:
             _CACHE_LIMIT, _CACHE_SOURCE = override, "override"
         else:
-            _CACHE_LIMIT = max(0, _free_ram_bytes() - reserved_bytes())
+            _CACHE_LIMIT = max(_HEAD_BYTES // 2, _free_ram_bytes() - reserved_bytes())
             _CACHE_SOURCE = "ram"
     return _CACHE_LIMIT
 
@@ -251,16 +276,20 @@ def cache_budget_note() -> str:
 
 
 def require_dense_capacity(dense_bytes: int, model_name: str) -> None:
-    """Refuse a model whose dense copies cannot fit, before anything is allocated.
+    """Refuse a model whose dense copies cannot fit at all, before anything allocated.
 
-    Otherwise the cache fills, drops a layer it needs again on the very next token,
-    and the process can die mid-decode. The budget is the same RAM probe less the
-    same reserve, so this compares against it instead of probing a second time. An
+    The test is the half-precision footprint, not the preferred one: a budget under
+    the whole set is a supported state -- every weight kept at half -- and testing the
+    fp32 figure refused models the tier exists to load. Otherwise the cache fills,
+    drops a layer it needs again on the very next token, and the process can die
+    mid-decode. The budget is the same RAM probe less the same reserve, floored at the
+    head's half copy, so this compares against it instead of probing a second time. An
     explicit SPECTRA_DENSE_CACHE_MB counts as consent to spend that much RAM and
     stream the rest, so it skips this check.
     """
     limit = cache_limit_bytes()
-    if _CACHE_SOURCE == "override" or dense_bytes <= limit:
+    half_bytes = dense_bytes / 2
+    if _CACHE_SOURCE == "override" or half_bytes <= limit:
         return
     total = psutil.virtual_memory().total
     reserve = (f"{_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB kept for activations, the KV "
@@ -270,10 +299,11 @@ def require_dense_capacity(dense_bytes: int, model_name: str) -> None:
                     f"still on disk when it was measured")
     raise MemoryError(
         f"Refusing to load '{model_name}': the CPU kernels expand its 4-bit weights to "
-        f"{dense_bytes / 1024 ** 3:.1f} GiB of dense weights, and the dense cache budget is "
+        f"{dense_bytes / 1024 ** 3:.1f} GiB of dense weights, {half_bytes / 1024 ** 3:.1f} "
+        f"GiB of them even at half precision, and the dense cache budget is "
         f"{limit / 1024 ** 3:.1f} GiB (the RAM free at load less {reserve}; "
         f"{total / 1024 ** 3:.1f} GiB installed). "
-        f"Free {(dense_bytes - limit) / 1024 ** 3:.1f} GiB or load a smaller "
+        f"Free {(half_bytes - limit) / 1024 ** 3:.1f} GiB or load a smaller "
         f"model. To try anyway, set SPECTRA_DENSE_CACHE_MB to the megabytes you are willing to "
         f"spend; weights that do not fit are dequantized on every use."
     )
@@ -388,9 +418,9 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
                   outlier_w: Optional[torch.Tensor] = None) -> Optional[torch.Tensor]:
     """Dense copy of the weight: the preferred dtype, fp16 when only that fits, else None.
 
-    None means the copy would not fit the budget. A budget under the whole set keeps the
-    weights in half precision, and one under half the set keeps whatever fits from the
-    front of the pass and streams the rest. Passing the outliers folds them into the
+    None means the copy would not fit the budget. A budget under the whole set keeps half
+    precision, and the plan keeps the head and then what the budget reaches, streaming
+    the rest. Passing the outliers folds them into the
     cached copy and records it in _MERGED, so the caller skips the separate projection.
     """
     global _CACHE_BYTES
@@ -409,13 +439,13 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     # sequential pass leaves an evicting LRU holding the tail of the set, so the next pass
     # starts on the weights it has just evicted -- no reuse at all, with every weight
     # rebuilt or unpacked again on every token. The budget therefore resolves to one of
-    # three states and never to somewhere in between: the whole set at the preferred
-    # dtype, the whole set at half precision, or a fill from the front of the pass with
-    # the rest streamed.
+    # two states and never to somewhere in between: the whole set at the preferred dtype,
+    # or, once the recorded set exceeds it, the plan that set is kept by -- the head, then
+    # a prefix at half precision, the rest streamed. A set small enough to be held whole
+    # at half is not a third state: the plan names every weight for it.
     known = _WORKING_SET_BYTES is not None
     fits = known and _WORKING_SET_BYTES <= limit
-    fits_half = known and not fits and _WORKING_SET_BYTES <= 2 * limit
-    fill = known and not fits and not fits_half
+    fill = known and not fits
     dtype = _DENSE_DTYPE
     if known and not fits:
         # Half the bytes keep every weight resident, which is what makes this state worth

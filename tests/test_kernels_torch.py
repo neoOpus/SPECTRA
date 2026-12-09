@@ -100,6 +100,7 @@ class CacheCase(unittest.TestCase):
         kt._CACHE_LIMIT = None
         kt._CACHE_SOURCE = None
         kt._PACKED_BYTES = None
+        kt._HEAD_BYTES = 0
         kt._WORKING_SET_BYTES = None
         kt._PINNED = None
         kt._PLAN_SIZES = None
@@ -368,6 +369,52 @@ class TestDenseCache(CacheCase):
         self.assertEqual(half.argmax().item(), fp32.argmax().item(), "fp16 top-1 must match")
         self.assertEqual(streamed.argmax().item(), fp32.argmax().item(), "streamed top-1 too")
 
+    def test_the_half_precision_head_adds_no_rounding_of_its_own_in_prefill(self):
+        # Decode rounds the fp16 GEMM's output; prefill never runs a half tensor at all --
+        # it casts the stored copy up and runs an fp32 GEMM -- so the fp32-versus-fp16
+        # difference there is the weight rounding alone. That is the case the 0.5B container
+        # shows on prefill logits (0.0625 at |logit| ~65, one fp16 spacing of the logits),
+        # and nothing else pins it: the unit tolerances are row-width bound, and the decode
+        # test above measures a different rounding. Reproducing the fp16 arm with an fp32
+        # matmul over its own stored copy is exact here (0.000000 measured), so a policy
+        # change that starts adding its own error -- an activation cast, a half GEMM, a
+        # double-counted merge -- fails this rather than moving logits quietly.
+        rows, cols = 4096, 896
+        torch.manual_seed(7)
+        packed, scales, zeros = _compressor_shaped(rows, cols, (3, 41, 500), scale=0.125)
+        outlier_idx = torch.tensor([3, 41, 500])
+        outlier_w = torch.randn(rows, 3)
+        x = torch.randn(8, cols)                    # prefill sized: single=False
+        set_bytes = rows * cols * 4
+
+        def logits(cache_mb):
+            self.use_cache_mb(cache_mb)
+            kt.set_dense_working_set(set_bytes)
+            out = kt.fused_w4a16_gemv_hdsq(x, packed, scales, zeros,
+                                           outlier_idx=outlier_idx, outlier_w=outlier_w)
+            return out, kt._CACHE[id(packed)][2]
+
+        fp32, copy32 = logits(16)                   # the 14 MiB set whole, as fp32
+        half, copy16 = logits(8)                    # the whole set as fp16
+        self.assertIs(copy32.dtype, torch.float32, "fp32 tier")
+        self.assertIs(copy16.dtype, torch.float16, "half tier")
+
+        # Bit-exact, not tolerant: prefill adds nothing of its own to either copy.
+        self.assertTrue(torch.equal(fp32, torch.nn.functional.linear(x, copy32)),
+                        "the fp32 tier must be its own copy projected, to the bit")
+        self.assertTrue(torch.equal(half, torch.nn.functional.linear(x, copy16.float())),
+                        "prefill must project the fp16 copy as fp32, to the bit")
+
+        as_half = fp32.half()
+        one_ulp = (torch.nextafter(as_half, torch.tensor(float("inf"))) - as_half).float()
+        moved = (half - fp32).abs().max().item()
+        self.assertLessEqual(moved, one_ulp.max().item(),
+                             "the fp16 head moved more than one fp16 ulp in prefill")
+        self.assertLess(moved / fp32.abs().max().item(), 1e-3,
+                        "weight rounding, not a change of accumulation")
+        self.assertTrue(torch.equal(half.argmax(dim=1), fp32.argmax(dim=1)),
+                        "every row's top-1 must survive the half store")
+
 
     def test_a_set_too_large_for_the_cache_fills_the_budget_from_the_front(self):
         # 1 MiB budget, 3.2 MiB of weights: neither dtype holds the set, so the budget goes
@@ -422,6 +469,36 @@ class TestDenseCache(CacheCase):
         self.assertTrue(all(a is b for a, b in zip(again, pinned_layers)),
                         "a fill must never drop or rebuild what it kept")
         self.assert_cached_bytes(984 * 1024)
+
+    def test_the_partial_tier_spends_the_budget_on_as_many_weights_as_fit(self):
+        # The shape the 900 MiB run uses on the 0.5B container: a set just over the budget at
+        # half the bytes, so every weight but the last few is kept. Measured there at 900 MiB:
+        # 163 of 169 weights resident, 899 MiB of the 900 MiB budget, 352 ms a token against
+        # 1113 for keeping the head alone (4 interleaved rounds, 3.2x).
+        self.use_cache_mb(1)
+        head = _quantize(800, 256)                         # 800 KiB dense, 400 KiB at half
+        layers = [_quantize(148, 256) for _ in range(9)]   # 148 KiB dense, 74 KiB at half
+        sizes = [(id(layer[0]), 148 * 256 * 4) for layer in layers]
+        sizes.append((id(head[0]), 800 * 256 * 4))
+        kt.set_dense_working_set((800 + 9 * 148) * 256 * 4, sizes, head_key=id(head[0]))
+
+        self.assertEqual(kt._PINNED, {id(head[0])} | {id(layer[0]) for layer in layers[:8]},
+                         "the head and every layer the budget reaches, 992 KiB of 1024")
+
+        spent = 800 * 256 * 2 + 8 * 148 * 256 * 2
+        self.assertLess(1024 ** 2 - spent, 148 * 256 * 2,
+                        "no weight's worth of the budget may be left idle")
+
+        self.assertIs(kt._dense_weight(*head).dtype, torch.float16)
+        kept = [kt._dense_weight(*layer) for layer in layers[:8]]
+        self.assertTrue(all(d is not None and d.dtype is torch.float16 for d in kept))
+        self.assertIsNone(kt._dense_weight(*layers[8]), "the one weight over the budget streams")
+        self.assert_cached_bytes(spent)
+
+        again = [kt._dense_weight(*layer) for layer in layers[:8]]
+        self.assertTrue(all(a is b for a, b in zip(again, kept)),
+                        "a pinned weight is never rebuilt or evicted")
+        self.assert_cached_bytes(spent)
 
     def test_a_weight_too_big_for_the_whole_budget_is_never_pinned(self):
         # The must-fit-at-all rule outranks the plan: a matrix whose half-precision copy is
@@ -668,8 +745,10 @@ class TestCacheBudget(CacheCase):
             kt.set_packed_footprint(packed)
             self.assertEqual(kt.cache_limit_bytes(), 9 * 1024 ** 3 - RESERVE - packed)
             self.assertIn("packed", kt.cache_budget_note())
+            # Refused only once even the half-precision footprint is over the budget.
+            limit = 9 * 1024 ** 3 - RESERVE - packed
             with self.assertRaises(MemoryError) as caught:
-                kt.require_dense_capacity(9 * 1024 ** 3 - RESERVE, "tight.trdc")
+                kt.require_dense_capacity(2 * limit + 2, "tight.trdc")
         self.assertIn("packed", str(caught.exception))
 
     def test_a_footprint_set_after_the_budget_is_fixed_changes_nothing(self):
@@ -682,6 +761,29 @@ class TestCacheBudget(CacheCase):
     def test_budget_never_goes_negative(self):
         with mock.patch.object(kt, "_free_ram_bytes", return_value=RESERVE // 4):
             self.assertEqual(kt.cache_limit_bytes(), 0)
+
+    def test_the_budget_is_floored_at_the_head_half_copy(self):
+        # The probe is taken while the weights are still being streamed in, and the head
+        # is the one weight every token reads: a host that is merely busy keeps it rather
+        # than unpacking the largest matrix in the model on every token.
+        with mock.patch.object(kt, "_free_ram_bytes", return_value=RESERVE + 64 * 1024 ** 2):
+            self.assertEqual(kt.cache_limit_bytes(), 64 * 1024 ** 2)
+            kt._CACHE_LIMIT = None
+            kt.set_head_footprint(1024 * 1024 ** 2)
+            self.assertEqual(kt.cache_limit_bytes(), 512 * 1024 ** 2,
+                             "half of the head, not the probe result")
+
+    def test_no_named_head_leaves_the_probe_alone(self):
+        with mock.patch.object(kt, "_free_ram_bytes", return_value=RESERVE + 64 * 1024 ** 2):
+            kt.set_head_footprint(0)
+            self.assertEqual(kt.cache_limit_bytes(), 64 * 1024 ** 2)
+
+    def test_the_override_is_not_floored(self):
+        self.use_cache_mb(1)
+        kt.set_head_footprint(1024 * 1024 ** 2)
+        with mock.patch.object(kt, "_free_ram_bytes", return_value=64 * 1024 ** 3):
+            self.assertEqual(kt.cache_limit_bytes(), 1024 ** 2)
+            kt.require_dense_capacity(64 * 1024 ** 3, "streamed.trdc")
 
     def test_override_win_the_ram_probe(self):
         for raw, expected in (("512", 512 * 1024 ** 2), ("0", 0), ("1.5", int(1.5 * 1024 ** 2))):
@@ -696,14 +798,20 @@ class TestCacheBudget(CacheCase):
         with self.assertRaises(ValueError):
             kt.cache_limit_bytes()
 
-    def test_load_is_refused_when_the_fp32_weights_cannot_fit(self):
+    def test_load_is_refused_only_when_the_weights_do_not_fit_at_half_either(self):
+        # A budget under the whole set is a supported state -- every weight kept at half --
+        # so the test is the half-precision footprint: 9 GiB of dense weights in an 8 GiB
+        # budget is 4.5 GiB at half and loads, where the fp32 test refused it.
         with mock.patch.object(kt, "_free_ram_bytes", return_value=9 * 1024 ** 3):
             kt.require_dense_capacity(7 * 1024 ** 3, "fits.trdc")  # 7 + 1 GiB reserve <= 9 GiB
+            kt.require_dense_capacity(9 * 1024 ** 3, "half-fits.trdc")
 
             with self.assertRaises(MemoryError) as caught:
-                kt.require_dense_capacity(9 * 1024 ** 3, "too-big.trdc")
+                kt.require_dense_capacity(17 * 1024 ** 3, "too-big.trdc")
             message = str(caught.exception)
             self.assertIn("too-big.trdc", message)
+            self.assertIn("half precision", message)
+            self.assertIn("0.5 GiB", message, "8.5 GiB at half against the 8 GiB budget")
             self.assertIn("GiB", message)
             self.assertIn("SPECTRA_DENSE_CACHE_MB", message, "the message must name the override")
 

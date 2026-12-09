@@ -925,13 +925,25 @@ class SpectraUniversalEngine:
         # the safe direction for a check that must run before anything is allocated.
         if plan.target_device == 'cpu':
             from spectra.kernels_torch import (cache_budget_note, dense_element_bytes,
-                                               require_dense_capacity, set_packed_footprint)
+                                               require_dense_capacity, set_head_footprint,
+                                               set_packed_footprint)
             dense_need = 0
             packed_need = 0
-            for meta in tensors.values():
+            head_need = 0
+            largest_need = 0
+            for name, meta in tensors.items():
                 if meta['type'] in ('q4_g32_hdsq', 'q4_g32'):
                     rows, cols = meta['shape'][:2]
-                    dense_need += rows * cols * dense_element_bytes()
+                    weight_need = rows * cols * dense_element_bytes()
+                    dense_need += weight_need
+                    # The head is the weight every token reads, and the budget is
+                    # floored at half of it. A tied head has no tensor of its own and
+                    # shares the embedding's buffer, which is the largest weight in the
+                    # container -- so the largest stands in when no name names a head.
+                    largest_need = max(largest_need, weight_need)
+                    if any(part in name for part in ('lm_head', 'output_layer',
+                                                     'output_projection')):
+                        head_need = max(head_need, weight_need)
                     packed_need += sum(meta.get(key, 0) for key in
                                        ('packed_len', 'scale_len',
                                         'outlier_idx_len', 'outlier_w_len'))
@@ -944,6 +956,8 @@ class SpectraUniversalEngine:
             # Those buffers are streamed in below, after the free-RAM probe the budget reads,
             # so they are charged to it instead of being assumed to be part of free RAM.
             set_packed_footprint(packed_need)
+            # Before the budget is first resolved, which floors it at half of this.
+            set_head_footprint(head_need or largest_need)
             print(f"[SPECTRA] Dense weight cache budget: {cache_budget_note()}")
             require_dense_capacity(dense_need, trdc_path.name)
 
