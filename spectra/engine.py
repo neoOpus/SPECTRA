@@ -1234,10 +1234,12 @@ class SpectraUniversalEngine:
                 _, out_head = get_model_backbone_and_head(model)
             except Exception:
                 out_head = None
-            head_key = None
             if isinstance(out_head, SpectraFusedLinear) and out_head.packed_weight is not None:
+                # The head goes first: the pass reaches it last, so a first-come fill never
+                # leaves room for it, and it is the largest single weight to stream.
                 head_key = id(out_head.packed_weight)
-            set_dense_working_set(working_set, sizes, head_key)
+                sizes.sort(key=lambda entry: entry[0] != head_key)
+            set_dense_working_set(working_set, sizes)
             print(f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB")
 
         # 8. Universal RoPE Initialization across architectures

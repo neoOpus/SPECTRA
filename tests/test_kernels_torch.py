@@ -104,7 +104,6 @@ class CacheCase(unittest.TestCase):
         kt._WORKING_SET_BYTES = None
         kt._PINNED = None
         kt._PLAN_SIZES = None
-        kt._PLAN_HEAD = None
         kt._PLAN_KEY = None
 
     def use_cache_mb(self, mb):
@@ -444,9 +443,9 @@ class TestDenseCache(CacheCase):
         self.use_cache_mb(1)
         head = _quantize(1200, 256)                        # 1.2 MiB dense, 600 KiB at half
         layers = [_quantize(256, 256) for _ in range(8)]   # 256 KiB dense, 128 KiB at half
-        sizes = [(id(layer[0]), 256 * 256 * 4) for layer in layers]   # pass order: head last
-        sizes.append((id(head[0]), 1200 * 256 * 4))
-        kt.set_dense_working_set((1200 + 8 * 256) * 256 * 4, sizes, head_key=id(head[0]))
+        sizes = [(id(head[0]), 1200 * 256 * 4)]
+        sizes += [(id(layer[0]), 256 * 256 * 4) for layer in layers]
+        kt.set_dense_working_set((1200 + 8 * 256) * 256 * 4, sizes)
 
         self.assertEqual(kt._PINNED, {id(head[0]), id(layers[0][0]),
                                       id(layers[1][0]), id(layers[2][0])},
@@ -478,9 +477,9 @@ class TestDenseCache(CacheCase):
         self.use_cache_mb(1)
         head = _quantize(800, 256)                         # 800 KiB dense, 400 KiB at half
         layers = [_quantize(148, 256) for _ in range(9)]   # 148 KiB dense, 74 KiB at half
-        sizes = [(id(layer[0]), 148 * 256 * 4) for layer in layers]
-        sizes.append((id(head[0]), 800 * 256 * 4))
-        kt.set_dense_working_set((800 + 9 * 148) * 256 * 4, sizes, head_key=id(head[0]))
+        sizes = [(id(head[0]), 800 * 256 * 4)]
+        sizes += [(id(layer[0]), 148 * 256 * 4) for layer in layers]
+        kt.set_dense_working_set((800 + 9 * 148) * 256 * 4, sizes)
 
         self.assertEqual(kt._PINNED, {id(head[0])} | {id(layer[0]) for layer in layers[:8]},
                          "the head and every layer the budget reaches, 992 KiB of 1024")
@@ -507,8 +506,8 @@ class TestDenseCache(CacheCase):
         self.use_cache_mb(1)
         head = _quantize(300, 256)                         # 150 KiB at half, fits
         vast = _quantize(4096, 256)                        # 2 MiB at half: over the whole budget
-        sizes = [(id(vast[0]), 4096 * 256 * 4), (id(head[0]), 300 * 256 * 4)]
-        kt.set_dense_working_set((4096 + 300) * 256 * 4, sizes, head_key=id(head[0]))
+        sizes = [(id(head[0]), 300 * 256 * 4), (id(vast[0]), 4096 * 256 * 4)]
+        kt.set_dense_working_set((4096 + 300) * 256 * 4, sizes)
 
         self.assertEqual(kt._PINNED, {id(head[0])}, "only the head fits")
         self.assertIsNotNone(kt._dense_weight(*head))

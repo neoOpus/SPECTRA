@@ -102,7 +102,6 @@ _WORKING_SET_BYTES: Optional[int] = None
 # budget switched after load cannot leave a fill running against the load-time figure.
 # None means the fill is first-come -- no sizes recorded, or the `pass` policy.
 _PLAN_SIZES: Optional[list] = None
-_PLAN_HEAD: Optional[int] = None
 _PLAN_KEY: Optional[tuple] = None
 _PINNED: Optional[set] = None
 # `size` plans the kept set from the recorded sizes, `pass` fills in pass order while
@@ -117,8 +116,7 @@ def dense_element_bytes() -> int:
     return _DENSE_DTYPE.itemsize
 
 
-def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None,
-                          head_key: Optional[int] = None) -> None:
+def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None) -> None:
     """Record the dense bytes one pass reads, so a weight that fits is not streamed.
 
     The loader is the only writer: after fusion it can see that a tied head and
@@ -126,19 +124,21 @@ def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None,
     rather than travelling through the kernel signatures, which mirror the Triton
     ones, and the policy it feeds is this module's cache anyway.
 
-    `sizes` optionally carries (id(packed weight), dense bytes) in pass order and, with
-    `head_key`, names the set a fill is planned from: the head first, because the pass
-    reaches it last and a first-come fill therefore never has room for it, then a prefix
-    of the layer weights sized to what the budget has left. The sizes are kept and the
+    `sizes` optionally carries (id(packed weight), dense bytes) with the head first, and
+    names the set a fill is planned from: the head, because the pass reaches it last and a
+    first-come fill therefore never has room for it, then the weights in the order given,
+    sized to what the budget has left. The sizes are kept and the
     plan is derived from them against the budget in force on each use, so a budget that
     changes after load -- bench.py's cache_mb switch does -- rebuilds the plan instead of
     filling against one made for the load-time figure. Without sizes the fill stays
     first-come and a weight is kept while there is room for it.
     """
-    global _WORKING_SET_BYTES, _PLAN_SIZES, _PLAN_HEAD
+    global _WORKING_SET_BYTES, _PLAN_SIZES, _PLAN_KEY
     _WORKING_SET_BYTES = max(0, int(total_bytes))
     _PLAN_SIZES = None if sizes is None else [(int(key), int(size)) for key, size in sizes]
-    _PLAN_HEAD = head_key
+    # New sizes supersede any plan. The memo keys on the budget and the policy only, so it
+    # is reset here instead of carrying id(_PLAN_SIZES) in the key to notice by itself.
+    _PLAN_KEY = None
     pinned_keys()
 
 
@@ -177,17 +177,12 @@ def pinned_keys(limit: Optional[int] = None) -> Optional[set]:
     # plan_key, not key: the loops below bind their own variable, and when this one was
     # called `key` the memo stored the last weight's id instead of the tuple, so the plan
     # was rebuilt on every call -- 114 us of the 207 us a cache hit cost, 163 times a token.
-    plan_key = (limit, mode, id(_PLAN_SIZES), _PLAN_HEAD)
+    plan_key = (limit, mode)
     if _PLAN_KEY == plan_key:
         return _PINNED
     pinned, held = set(), 0
-    if _PLAN_HEAD is not None:
-        # A weight that cannot fit the budget on its own is never pinned, head or not.
-        head_half = next((size // 2 for weight_key, size in _PLAN_SIZES
-                          if weight_key == _PLAN_HEAD), 0)
-        if head_half <= limit:
-            pinned.add(_PLAN_HEAD)
-            held = head_half
+    # Walked in the order the caller gave, head first. A weight whose half copy cannot fit
+    # the budget on its own is skipped, head or not -- the must-fit rule outranks the plan.
     for weight_key, dense_bytes in _PLAN_SIZES:
         if weight_key in pinned:
             continue
