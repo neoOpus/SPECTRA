@@ -72,9 +72,9 @@ def _fused_w4a16_gemv_hdsq_kernel(
         w_low = (low_nibble - z_expanded) * s_expanded
         w_high = (high_nibble - z_expanded) * s_expanded
 
-        # Load activation vector elements
+        # Marlin layout: 0..15 of a group sit in the low nibbles, 16..31 in the high, so
+        # byte b of a 16-byte run feeds two activations 16 apart.
         offs_k_byte = tl.arange(0, BLOCK_K // 2)
-        # Marlin layout: 0..15 in low nibbles, 16..31 in high nibbles per 16-byte block
         g_idx = offs_k_byte // 16
         rem_idx = offs_k_byte % 16
         k_low = k_start + g_idx * 32 + rem_idx
@@ -245,6 +245,7 @@ def _batched_w4a16_gemm_kernel(
             w_low = ((low - z_exp) * s_exp).to(tl.float16)
             w_high = ((high - z_exp) * s_exp).to(tl.float16)
 
+        # Marlin layout, as in the GEMV: low nibbles are the first 16 of a group.
         g_idx = offs_k_byte // 16
         rem_idx = offs_k_byte % 16
         k_low = k_start + g_idx * 32 + rem_idx
