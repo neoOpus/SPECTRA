@@ -276,6 +276,19 @@ def prompt_lookup_draft(input_ids: torch.Tensor, gamma: int = 3, min_ngram: int 
     return None
 
 
+def speculative_enabled() -> bool:
+    """Whether generation runs the prompt-lookup verify pass.
+
+    SPECTRA_SPECULATIVE=1 turns it on. The pass drafts up to three tokens from an
+    n-gram match in the sequence so far, verifies all of them in one forward and rolls
+    the KV cache back to the last accepted token. Verification is greedy -- it compares
+    the model's argmax with the drafted token -- so the flag makes generation greedy
+    whatever the sampling knobs say; that is the standard trade for a draft that comes
+    from the sequence rather than from a smaller model.
+    """
+    return os.environ.get("SPECTRA_SPECULATIVE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def rollback_kv_cache(cache, num_tokens_to_remove: int):
     """
     Safely rolls back the KV cache by num_tokens_to_remove positions upon rejection of speculative tokens.
@@ -2203,6 +2216,8 @@ class SpectraUniversalEngine:
 
         t_start_decode = time.perf_counter()
         cur_input = next_token
+        # Acceptance telemetry for the speculative pass, read after the run.
+        self._spec_stats = {"passes": 0, "drafted": 0, "accepted": 0}
 
         with torch.no_grad():
             while len(generated_ids) < max_new_tokens:
@@ -2216,7 +2231,7 @@ class SpectraUniversalEngine:
 
                 # Pure verified autoregressive generation with sampling penalties
                 speculative_success = False
-                if False:
+                if speculative_enabled() and remaining > 1:
                     curr_full_seq = torch.cat([
                         inp.input_ids,
                         torch.tensor([generated_ids], device=self.target_device, dtype=inp.input_ids.dtype)
@@ -2226,6 +2241,8 @@ class SpectraUniversalEngine:
 
                     if draft_cands is not None and draft_cands.shape[1] > 0:
                         K = draft_cands.shape[1]
+                        self._spec_stats["passes"] += 1
+                        self._spec_stats["drafted"] += K
                         eval_input = torch.cat([cur_input, draft_cands], dim=-1)
                         out = model_forward_step(self.model, eval_input, cache=past_kv)
                         past_kv = getattr(out, 'past_key_values', getattr(out, 'cache_params', past_kv))
@@ -2252,6 +2269,7 @@ class SpectraUniversalEngine:
                                 bonus_token = eval_logits[0, K, :].argmax().item()
                                 num_rollback = 0
 
+                            self._spec_stats["accepted"] += len(accepted_cands)
                             if num_rollback > 0:
                                 rollback_kv_cache(past_kv, num_rollback)
 
