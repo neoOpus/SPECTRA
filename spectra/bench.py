@@ -456,25 +456,45 @@ def cache_floor(engine, rounds=FLOOR_ROUNDS):
     The floor a decode step cannot beat: identical matrices and bytes, no glue. Printed
     beside every decode number so a slow build can be told from a slow host, which is
     the distinction this benchmark kept failing to make.
+
+    Each matrix gets its own contiguous row. Slicing one wide row -- x[:, :in_features]
+    sized for the widest matrix -- hands the GEMV a strided view, and that measured 111
+    ms against 92.8 for the same projections with a contiguous row apiece, so a floor
+    taken that way is above the real one and stops being a lower bound.
+
+    `wrapper_ms` repeats the pass through each module's own forward instead of F.linear,
+    and the difference between the two is the SpectraFusedLinear call itself -- the
+    activation cast, the bias, the merged outlier columns -- rather than weight math.
     """
     mods, dense = _floor_inputs(engine)
     resident = [m for m in mods if dense[id(m)] is not None]
     if not resident:
         return None
-    x = torch.zeros(1, max(m.in_features for m in resident), dtype=torch.float32)
+    inputs = [(m, dense[id(m)], torch.zeros(1, m.in_features, dtype=dense[id(m)].dtype))
+              for m in resident]
 
-    def timed():
+    def timed(call):
         start = time.perf_counter()
-        for m in resident:
-            copy = dense[id(m)]
-            F.linear(x[:, :m.in_features].to(copy.dtype), copy)
+        for module, copy, row in inputs:
+            call(module, copy, row)
         return time.perf_counter() - start
 
-    timed()  # fill the thread pool and touch every page before anything is recorded
-    samples = [timed() for _ in range(rounds)]
+    def gemv(module, copy, row):
+        F.linear(row, copy)
+
+    def wrapper(module, copy, row):
+        module(row)
+
+    timed(gemv)  # fill the thread pool and touch every page before anything is recorded
+    timed(wrapper)
+    samples = [timed(gemv) for _ in range(rounds)]
+    wrapped = [timed(wrapper) for _ in range(rounds)]
     mib = _mib(resident, dense)
     return {"mib": mib, "min_ms": min(samples) * 1000,
-            "ms": median(samples) * 1000, "rounds": len(samples)}
+            "ms": median(samples) * 1000,
+            "wrapper_min_ms": min(wrapped) * 1000,
+            "wrapper_ms": median(wrapped) * 1000,
+            "rounds": len(samples)}
 
 
 def report_floor(engine, ms_per_token):
@@ -492,6 +512,10 @@ def report_floor(engine, ms_per_token):
           f"= {floor['mib'] / 1024 / (floor['ms'] / 1000):.1f} GiB/s; "
           f"{(ms_per_token - floor['ms']) / ms_per_token * 100:.0f}% of the step is above "
           f"it (glue, attention, sampling and any streamed weight)")
+    print(f"[bench] the SpectraFusedLinear wrapper over that floor: "
+          f"{floor['wrapper_ms']:.1f} ms median, {floor['wrapper_min_ms']:.1f} ms min, "
+          f"{floor['wrapper_ms'] - floor['ms']:+.1f} ms of the step is the wrapper call "
+          f"rather than the GEMV")
     return dict(floor, cached_mib=cached, streamed_mib=streamed)
 
 
@@ -1002,6 +1026,8 @@ def main():
             record.update({
                 "floor_ms": round(floor["ms"], 1),
                 "floor_min_ms": round(floor["min_ms"], 1),
+                "floor_wrapper_ms": round(floor["wrapper_ms"], 1),
+                "floor_wrapper_delta_ms": round(floor["wrapper_ms"] - floor["ms"], 1),
                 "weight_mib": round(moved, 1),
                 "weight_gibs": round(moved / 1024 / (baseline_ms / 1000), 2),
             })
