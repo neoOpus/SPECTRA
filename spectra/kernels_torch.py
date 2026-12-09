@@ -174,24 +174,28 @@ def pinned_keys(limit: Optional[int] = None) -> Optional[set]:
         _PINNED, _PLAN_KEY = None, None
         return None
     limit = cache_limit_bytes() if limit is None else max(0, int(limit))
-    key = (limit, mode, id(_PLAN_SIZES), _PLAN_HEAD)
-    if _PLAN_KEY == key:
+    # plan_key, not key: the loops below bind their own variable, and when this one was
+    # called `key` the memo stored the last weight's id instead of the tuple, so the plan
+    # was rebuilt on every call -- 114 us of the 207 us a cache hit cost, 163 times a token.
+    plan_key = (limit, mode, id(_PLAN_SIZES), _PLAN_HEAD)
+    if _PLAN_KEY == plan_key:
         return _PINNED
     pinned, held = set(), 0
     if _PLAN_HEAD is not None:
         # A weight that cannot fit the budget on its own is never pinned, head or not.
-        head_half = next((size // 2 for key, size in _PLAN_SIZES if key == _PLAN_HEAD), 0)
+        head_half = next((size // 2 for weight_key, size in _PLAN_SIZES
+                          if weight_key == _PLAN_HEAD), 0)
         if head_half <= limit:
             pinned.add(_PLAN_HEAD)
             held = head_half
-    for key, dense_bytes in _PLAN_SIZES:
-        if key in pinned:
+    for weight_key, dense_bytes in _PLAN_SIZES:
+        if weight_key in pinned:
             continue
         half = dense_bytes // 2
         if half <= limit and held + half <= limit:
-            pinned.add(key)
+            pinned.add(weight_key)
             held += half
-    _PINNED, _PLAN_KEY = pinned, key
+    _PINNED, _PLAN_KEY = pinned, plan_key
     # A new plan means the cache may hold copies this budget cannot pay for: fills made
     # under a larger budget, or under the other policy. Drop them here, once, rather than
     # when each weight happens to be asked for again -- the cache-hit path returns before
