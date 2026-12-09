@@ -187,7 +187,7 @@ def pinned_keys(limit: Optional[int] = None) -> Optional[set]:
         if weight_key in pinned:
             continue
         half = dense_bytes // 2
-        if half <= limit and held + half <= limit:
+        if held + half <= limit:
             pinned.add(weight_key)
             held += half
     _PINNED, _PLAN_KEY = pinned, plan_key
@@ -442,11 +442,12 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     # or, once the recorded set exceeds it, the plan that set is kept by -- the head, then
     # a prefix at half precision, the rest streamed. A set small enough to be held whole
     # at half is not a third state: the plan names every weight for it.
-    known = _WORKING_SET_BYTES is not None
-    fits = known and _WORKING_SET_BYTES <= limit
-    fill = known and not fits
+    # A recorded set larger than the budget is the fill state: keep what the plan names at
+    # half precision, stream the rest. No recorded footprint means the whole-set rule and
+    # the LRU, below.
+    fill = _WORKING_SET_BYTES is not None and _WORKING_SET_BYTES > limit
     dtype = _DENSE_DTYPE
-    if known and not fits:
+    if fill:
         # Half the bytes keep every weight resident, which is what makes this state worth
         # having, and pack twice the weights into the budget a fill has to spend: 942 MiB
         # instead of 1884 on this set, 169 of 169 weights resident at 1364 and 1300 MiB,
