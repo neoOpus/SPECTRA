@@ -1,4 +1,5 @@
 import ast
+import inspect
 import pathlib
 import unittest
 
@@ -6,7 +7,10 @@ import torch
 
 from spectra.compressor import SpectraCompressor
 
-KERNELS_SRC = pathlib.Path(__file__).resolve().parent.parent / "spectra" / "kernels.py"
+SPECTRA_SRC = pathlib.Path(__file__).resolve().parent.parent / "spectra"
+KERNELS_SRC = SPECTRA_SRC / "kernels.py"
+ENGINE_SRC = SPECTRA_SRC / "engine.py"
+COMPRESSOR_SRC = SPECTRA_SRC / "compressor.py"
 GPU_WRAPPERS = ("fused_w4a16_gemv_hdsq", "batched_w4a16_gemm")
 
 try:
@@ -37,6 +41,24 @@ class TestKernelSignature(unittest.TestCase):
         # Containers are marlin-packed (SpectraCompressor._quantize_chunk_group32), so the
         # kernels read that layout unconditionally; there is no second layout to select.
         self.assertNotIn("MARLIN_LAYOUT", self.source)
+
+
+class TestLayoutIsSingleSourced(unittest.TestCase):
+    """Containers are marlin-packed, so nothing may offer a second layout to select."""
+
+    def test_engine_modules_do_not_take_a_layout_flag(self):
+        from spectra import engine
+
+        for cls in (engine.SpectraFusedLinear, engine.SpectraFusedEmbedding):
+            for fn in (cls.__init__, cls.set_weights):
+                names = list(inspect.signature(fn).parameters)
+                self.assertNotIn("marlin_layout", names,
+                                 f"{cls.__name__}.{fn.__name__} still declares marlin_layout")
+
+    def test_the_engine_and_the_compressor_never_name_the_layout(self):
+        for path in (ENGINE_SRC, COMPRESSOR_SRC):
+            self.assertNotIn("marlin_layout", path.read_text(encoding="utf-8"),
+                             f"{path.name} still names the layout as a choice")
 
 
 class TestSpectraKernels(unittest.TestCase):

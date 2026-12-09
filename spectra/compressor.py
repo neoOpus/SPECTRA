@@ -529,7 +529,6 @@ class SpectraCompressor:
                         "num_outliers": outlier_idx.numel(),
                         "outlier_ratio": round(actual_ratio, 4),
                         "kurtosis": round(kurtosis, 2),
-                        "marlin_layout": True,
                         "total_len": c_len
                     }
 

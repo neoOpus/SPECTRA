@@ -48,15 +48,13 @@ class SpectraFusedLinear(nn.Module):
         out_features: int,
         group_size: int = 32,
         has_bias: bool = False,
-        enable_hdsq: bool = True,
-        marlin_layout: bool = False
+        enable_hdsq: bool = True
     ):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
         self.group_size = group_size
         self.enable_hdsq = enable_hdsq
-        self.marlin_layout = marlin_layout
 
         self.register_buffer("packed_weight", None)
         self.register_buffer("scales", None)
@@ -76,13 +74,11 @@ class SpectraFusedLinear(nn.Module):
         zeros: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
         outlier_idx: Optional[torch.Tensor] = None,
-        outlier_weight: Optional[torch.Tensor] = None,
-        marlin_layout: bool = False
+        outlier_weight: Optional[torch.Tensor] = None
     ):
         self.packed_weight = packed_w
         self.scales = scales
         self.zeros = zeros
-        self.marlin_layout = marlin_layout
         if bias is not None:
             self.bias = nn.Parameter(bias, requires_grad=False)
         if outlier_idx is not None and outlier_weight is not None:
@@ -134,12 +130,11 @@ class SpectraFusedEmbedding(nn.Module):
     Only dynamically gathers and dequantizes active token rows during forward pass.
     Zero-VRAM static blowup: reduces memory footprint by 70-80% compared to dense FP16 embeddings.
     """
-    def __init__(self, num_embeddings: int, embedding_dim: int, group_size: int = 32, marlin_layout: bool = False):
+    def __init__(self, num_embeddings: int, embedding_dim: int, group_size: int = 32):
         super().__init__()
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
         self.group_size = group_size
-        self.marlin_layout = marlin_layout
         self.register_buffer("packed_weight", None)
         self.register_buffer("scales", None)
         self.register_buffer("zeros", None)
@@ -157,15 +152,13 @@ class SpectraFusedEmbedding(nn.Module):
         scales: torch.Tensor,
         zeros: torch.Tensor,
         outlier_idx: Optional[torch.Tensor] = None,
-        outlier_weight: Optional[torch.Tensor] = None,
-        marlin_layout: bool = False
+        outlier_weight: Optional[torch.Tensor] = None
     ):
         self.packed_weight = packed_w
         self.scales = scales
         self.zeros = zeros
         self.outlier_idx = outlier_idx
         self.outlier_weight = outlier_weight
-        self.marlin_layout = marlin_layout
 
     @torch.compiler.disable
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -189,20 +182,14 @@ class SpectraFusedEmbedding(nn.Module):
         low = (p_sub & 0x0F).float()
         high = ((p_sub >> 4) & 0x0F).float()
 
-        if getattr(self, 'marlin_layout', False):
-            # Marlin layout: 0..15 in low, 16..31 in high per 16 bytes (1 group = 32 weights)
-            num_tokens = flat_ids.numel()
-            num_groups = self.embedding_dim // self.group_size
-            low_grp = low.reshape(num_tokens, num_groups, 16)
-            high_grp = high.reshape(num_tokens, num_groups, 16)
-            unpacked = torch.cat([low_grp, high_grp], dim=-1)
-        else:
-            # Even-Odd layout: 2k in low, 2k+1 in high
-            unpacked = torch.stack([low, high], dim=-1).reshape(
-                flat_ids.numel(),
-                self.embedding_dim // self.group_size,
-                self.group_size
-            )
+        # Marlin layout: 0..15 in low, 16..31 in high per 16 bytes (1 group = 32 weights).
+        # The compressor writes that layout into every container, so there is no second
+        # layout to select here.
+        num_tokens = flat_ids.numel()
+        num_groups = self.embedding_dim // self.group_size
+        low_grp = low.reshape(num_tokens, num_groups, 16)
+        high_grp = high.reshape(num_tokens, num_groups, 16)
+        unpacked = torch.cat([low_grp, high_grp], dim=-1)
 
         # 3. Dynamic microscale and zero-point reconstruction
         target_dtype = getattr(self, 'target_dtype', None) or (self.outlier_weight.dtype if self.outlier_weight is not None else self.scales.dtype)
@@ -1100,19 +1087,16 @@ class SpectraUniversalEngine:
                     linear_name = parts[-2]
                     attr_name = parts[-1]
 
-                    is_marlin = meta.get('marlin_layout', False)
                     target_submod = getattr(parent_mod, linear_name, None)
                     if isinstance(target_submod, nn.Embedding):
                         fused_emb = SpectraFusedEmbedding(
                             num_embeddings=N,
                             embedding_dim=K,
-                            group_size=group_size,
-                            marlin_layout=is_marlin
+                            group_size=group_size
                         ).to(cur_target_dev)
                         fused_emb.set_weights(
                             p_c, s_c, z_c,
-                            outlier_idx=oi_c, outlier_weight=ow_c,
-                            marlin_layout=is_marlin
+                            outlier_idx=oi_c, outlier_weight=ow_c
                         )
                         target_dt = getattr(model, 'dtype', None)
                         if target_dt is None or target_dt == torch.float32:
@@ -1127,8 +1111,7 @@ class SpectraUniversalEngine:
                             has_b = old_bias is not None and not old_bias.is_meta
                             fused_linear = SpectraFusedLinear(
                                 in_features=K, out_features=N, group_size=group_size,
-                                has_bias=has_b, enable_hdsq=has_hdsq,
-                                marlin_layout=is_marlin
+                                has_bias=has_b, enable_hdsq=has_hdsq
                             ).to(cur_target_dev)
                             if has_b:
                                 fused_linear.bias = old_bias
@@ -1136,7 +1119,7 @@ class SpectraUniversalEngine:
                             cur_layer = fused_linear
 
                         if attr_name == 'weight':
-                            cur_layer.set_weights(p_c, s_c, z_c, outlier_idx=oi_c, outlier_weight=ow_c, marlin_layout=is_marlin)
+                            cur_layer.set_weights(p_c, s_c, z_c, outlier_idx=oi_c, outlier_weight=ow_c)
 
                 elif "lossless" in ttype or ttype in ['lossless_fp16', 'lossless_bf16', 'fp16_lossless', 'lossless']:
                     raw = f_trdc.read(meta['total_len'])
@@ -1219,8 +1202,7 @@ class SpectraUniversalEngine:
                         inp_embed.scales,
                         inp_embed.zeros,
                         outlier_idx=inp_embed.outlier_idx,
-                        outlier_weight=inp_embed.outlier_weight,
-                        marlin_layout=getattr(inp_embed, 'marlin_layout', False)
+                        outlier_weight=inp_embed.outlier_weight
                     )
                 elif hasattr(out_head, 'weight') and getattr(out_head.weight, 'is_meta', False):
                     if hasattr(inp_embed, 'weight') and not inp_embed.weight.is_meta:
