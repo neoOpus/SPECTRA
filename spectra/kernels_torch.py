@@ -97,10 +97,10 @@ _CONVERTED: "OrderedDict[int, tuple]" = OrderedDict()
 # engine.load fills it in; None means unknown, and then the LRU and the whole-budget
 # test in _dense_weight are all that decide.
 _WORKING_SET_BYTES: Optional[int] = None
-# The set a fill keeps is not stored, only the sizes it is derived from: the plan is
-# rebuilt whenever the budget or the policy differs from the one it was made for, so a
-# budget switched after load cannot leave a fill running against the load-time figure.
-# None means the fill is first-come -- no sizes recorded, or the `pass` policy.
+# The set a fill keeps. It is rebuilt whenever the budget or the policy differs from the
+# one it was made for, so a budget switched after load cannot leave a fill running against
+# the load-time figure. None means the fill is first-come -- no sizes recorded, or the
+# `pass` policy.
 _PLAN_SIZES: Optional[list] = None
 _PLAN_KEY: Optional[tuple] = None
 _PINNED: Optional[set] = None
@@ -125,21 +125,22 @@ def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None) -> Non
     ones, and the policy it feeds is this module's cache anyway.
 
     `sizes` optionally carries (id(packed weight), dense bytes) with the head first, and
-    names the set a fill is planned from: the head, because the pass reaches it last and a
-    first-come fill therefore never has room for it, then the weights in the order given,
-    sized to what the budget has left. The sizes are kept and the
-    plan is derived from them against the budget in force on each use, so a budget that
-    changes after load -- bench.py's cache_mb switch does -- rebuilds the plan instead of
-    filling against one made for the load-time figure. Without sizes the fill stays
-    first-come and a weight is kept while there is room for it.
+    names the set a fill is planned from: the head, because a head with its own tensor runs
+    last and a first-come fill never has room for it, then the weights in the order given,
+    sized to what the budget has left. Only the sizes are kept: the plan is derived from
+    them against the budget in force, so a budget that changes after load -- bench.py's
+    cache_mb switch does -- rebuilds it instead of filling against the load-time figure.
+    Without sizes the fill stays first-come and a weight is kept while there is room.
     """
     global _WORKING_SET_BYTES, _PLAN_SIZES, _PLAN_KEY
     _WORKING_SET_BYTES = max(0, int(total_bytes))
     _PLAN_SIZES = None if sizes is None else [(int(key), int(size)) for key, size in sizes]
     # New sizes supersede any plan. The memo keys on the budget and the policy only, so it
-    # is reset here instead of carrying id(_PLAN_SIZES) in the key to notice by itself.
+    # is reset here instead of carrying id(_PLAN_SIZES) in the key to notice by itself; the
+    # first weight to ask derives it against the budget in force then. The policy is read
+    # here so a bad SPECTRA_DENSE_PIN fails the load, not the first decode step.
     _PLAN_KEY = None
-    pinned_keys()
+    pin_mode()
 
 
 def pin_mode() -> str:
@@ -157,29 +158,50 @@ def pin_mode() -> str:
     return raw
 
 
-def pinned_keys(limit: Optional[int] = None) -> Optional[set]:
-    """The weights a fill keeps under `limit`, derived from the recorded sizes.
+def _trim(limit: int, keep: Optional[set] = None) -> None:
+    """Drop copies until the cache fits `limit` and holds nothing outside `keep`.
+
+    Called once, when a plan is derived: that is the only moment either rule can fire, and
+    the fill branch never evicts, so a copy the smaller budget cannot pay for would
+    otherwise sit in the cache, counted, for the rest of the run. `keep` is the set the
+    plan names; the pass policy names nothing, so only the budget applies to it, and its
+    entries sit in pass order -- the last one is what a fill starting now would not reach.
+    """
+    if keep is not None:
+        for stale in [k for k in _CACHE if k not in keep]:
+            _drop(stale)
+    while _CACHE and _CACHE_BYTES > limit:
+        _drop(next(reversed(_CACHE)))
+
+
+def pinned_keys() -> Optional[set]:
+    """The set a fill keeps under the budget in force, derived from the recorded sizes.
 
     None means the fill is first-come: no sizes were recorded, or the policy is `pass`.
-    The derivation is memoised against the budget and policy it was made for, because the
-    fill branch never evicts a pinned weight: a plan made for a larger budget would hold
-    weights the limit cannot pay for, and the fill would spend the budget twice -- which
-    is what switching SPECTRA_DENSE_CACHE_MB between A/B arms produced (9 of 9 weights
-    kept at a 2 MiB load-time budget, 1662976 bytes cached against 1048576 after the
-    switch to 1 MiB, 614400 over).
+    A plan that differs from the last one trims the cache to itself (_trim), because the
+    fill branch never evicts a pinned weight: weights kept for a larger budget would be
+    served and spend the budget twice -- which is what switching SPECTRA_DENSE_CACHE_MB
+    between A/B arms produced (9 of 9 weights kept at a 2 MiB load-time budget, 1662976
+    bytes cached against 1048576 after the switch to 1 MiB, 614400 over). The result is
+    memoised on the budget and the policy, the only two inputs it is made from.
     """
     global _PINNED, _PLAN_KEY
     mode = pin_mode()
-    if _PLAN_SIZES is None or mode == "pass":
+    if _PLAN_SIZES is None:
         _PINNED, _PLAN_KEY = None, None
         return None
-    limit = cache_limit_bytes() if limit is None else max(0, int(limit))
-    # plan_key, not key: the loops below bind their own variable, and when this one was
-    # called `key` the memo stored the last weight's id instead of the tuple, so the plan
-    # was rebuilt on every call -- 114 us of the 207 us a cache hit cost, 163 times a token.
+    limit = cache_limit_bytes()
+    # plan_key, not key: the loop below binds `key`, and with the same name here the memo
+    # stored the last weight's id, so every call rebuilt the plan (114 us of a 207 us hit).
     plan_key = (limit, mode)
     if _PLAN_KEY == plan_key:
         return _PINNED
+    if mode == "pass":
+        # The pass policy derives no set: a fill keeps whatever it reaches first, so the
+        # budget is the whole of its plan.
+        _PINNED, _PLAN_KEY = None, plan_key
+        _trim(limit)
+        return None
     pinned, held = set(), 0
     # Walked in the order the caller gave, head first. A weight whose half copy cannot fit
     # the budget on its own is skipped, head or not -- the must-fit rule outranks the plan.
@@ -191,12 +213,7 @@ def pinned_keys(limit: Optional[int] = None) -> Optional[set]:
             pinned.add(weight_key)
             held += half
     _PINNED, _PLAN_KEY = pinned, plan_key
-    # A new plan means the cache may hold copies this budget cannot pay for: fills made
-    # under a larger budget, or under the other policy. Drop them here, once, rather than
-    # when each weight happens to be asked for again -- the cache-hit path returns before
-    # the fill's checks, so a stale entry would otherwise be served and counted forever.
-    for stale in [k for k in _CACHE if k not in pinned]:
-        _drop(stale)
+    _trim(limit, pinned)
     return pinned
 
 
@@ -492,14 +509,11 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
 
     nbytes = half_bytes if dtype is torch.float16 else dense_bytes
 
-    # A fill serves only what its plan pays for, and the plan is derived before the hit
-    # check: a cache filled under a larger budget would otherwise be served entry by
-    # entry, still holding bytes this budget cannot pay for, because a hit returns
-    # before any of the fill's checks run. Deriving it here also trims those entries,
-    # so the first weight of a pass leaves the cache inside the limit.
-    keep = pinned_keys(limit) if fill else None
-    if keep is not None and key not in keep:
-        _drop(key)
+    # A fill serves only what its plan pays for. The plan is derived here, before the hit
+    # check, because a hit returns before any of the fill's checks run: a copy kept for a
+    # larger budget would otherwise be served, and counted, for the rest of the run.
+    plan = pinned_keys() if fill else None
+    if plan is not None and key not in plan:
         return None
 
     # The version counters catch in-place overwrites, which the engine's
@@ -538,6 +552,63 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     return dense
 
 
+# ---------------------------------------------------------------------------
+# Optional prebuilt half copy, served from page cache
+# ---------------------------------------------------------------------------
+
+# id(packed_w) -> half-precision view into the mapped file, for the weights a budget
+# cannot hold. Empty unless SPECTRA_FP16_MMAP asked for it at load.
+_FP16_MMAP: Dict[int, torch.Tensor] = {}
+
+
+def fp16_mmap_enabled() -> bool:
+    """SPECTRA_FP16_MMAP=1 asks for the prebuilt half copy instead of block dequant."""
+    return os.environ.get("SPECTRA_FP16_MMAP", "").strip().lower() not in ("", "0", "false", "no")
+
+
+def fp16_mmap_path(container) -> str:
+    """The blob sits beside its container, so a second load finds it."""
+    return str(container) + ".fp16mmap"
+
+
+def fp16_mmap_bytes(items) -> int:
+    """Bytes the blob needs: every weight at half precision, outliers excluded."""
+    total = 0
+    for _, _, scales, _ in items:
+        rows, groups = scales.shape
+        total += rows * groups * GROUP_SIZE * 2
+    return total
+
+
+def build_fp16_mmap(path: str, items) -> Optional[str]:
+    """Write every weight to one file at half precision, then map it back.
+
+    `items` is (key, packed_w, scales, zeros) per weight. The file is written once and
+    reused on a later load when its size already matches, so only the first load pays the
+    unpack. Returns the path, or None when the file cannot be written or mapped.
+    """
+    total = fp16_mmap_bytes(items)
+    if total <= 0:
+        return None
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) != total:
+            with open(path, "wb") as f:
+                for _, packed_w, scales, zeros in items:
+                    rows = scales.shape[0]
+                    block = _dequant_rows(packed_w, scales, zeros, 0, rows, dtype=torch.float16)
+                    f.write(block.numpy().tobytes())
+        mapped = torch.from_file(path, shared=True, size=total // 2, dtype=torch.float16)
+    except Exception:
+        return None
+    offset = 0
+    for key, _, scales, _ in items:
+        rows, groups = scales.shape
+        width = groups * GROUP_SIZE
+        _FP16_MMAP[key] = mapped[offset:offset + rows * width].view(rows, width)
+        offset += rows * width
+    return path
+
+
 def _streamed_project(x: torch.Tensor, packed_w: torch.Tensor, scales: torch.Tensor,
                       zeros: torch.Tensor) -> torch.Tensor:
     """Dequantize one row block at a time and project it while it is still hot.
@@ -546,6 +617,11 @@ def _streamed_project(x: torch.Tensor, packed_w: torch.Tensor, scales: torch.Ten
     half of them, and only the activation is cast, once, instead of every block being
     cast back up. Each block's GEMV comes back fp16 and is widened into the fp32 output.
     """
+    mapped = _FP16_MMAP.get(id(packed_w))
+    if mapped is not None:
+        # One GEMM over the whole matrix, its pages already in page cache: no unpack, no
+        # block loop. This is the path SPECTRA_FP16_MMAP exists to serve.
+        return F.linear(x.to(mapped.dtype), mapped).float()
     rows, groups = scales.shape
     out = torch.empty((x.shape[0], rows), dtype=torch.float32)
     step = _block_rows(groups * GROUP_SIZE, 2, _STREAM_BLOCK_BYTES)
