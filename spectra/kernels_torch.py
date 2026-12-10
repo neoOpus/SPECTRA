@@ -467,8 +467,10 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         #
         # The tier is not bit-identical to the fp32 copy and must not be read as such: one
         # decode step of the 0.5B container with every weight at this dtype moves the
-        # logits by up to 0.594 against the fp32 cached run (mean 0.126, logits sd 2.82),
-        # top-1 unchanged and top-5 reordered. Anything comparing across this dtype
+        # logits by up to 0.219 against the fp32 cached run (mean 0.038, logits sd 3.15).
+        # At the largest logit that is 14 fp16 ulp; per logit the median move is 16 ulp,
+        # and the worst above |logit| 1 is 200. The copies differ by at most half an fp16
+        # ulp. Top-1 and top-5 are unchanged. Anything comparing across this dtype
         # compares within a tolerance -- rtol 1e-3, atol 5e-3 in tests/test_kernels_torch
         # at row widths up to 256 -- and never for equality. That tolerance is a
         # unit-scale one and does not reach head width, where an fp16 GEMM rounds its own
