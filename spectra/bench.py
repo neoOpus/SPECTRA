@@ -470,7 +470,11 @@ def cache_floor(engine, rounds=FLOOR_ROUNDS):
     resident = [m for m in mods if dense[id(m)] is not None]
     if not resident:
         return None
-    inputs = [(m, dense[id(m)], torch.zeros(1, m.in_features, dtype=dense[id(m)].dtype))
+    # The row goes on the copy's device: a CPU row against a CUDA copy raises, which is
+    # the one thing this floor must not do on the path it is meant to measure.
+    inputs = [(m, dense[id(m)],
+               torch.zeros(1, m.in_features, dtype=dense[id(m)].dtype,
+                           device=dense[id(m)].device))
               for m in resident]
 
     def timed(call):
@@ -814,23 +818,23 @@ def parse_config(spec):
 
 
 def apply_config(config):
-    """Switch configuration and drop everything that was built under the old one."""
+    """Switch configuration and drop the copies built under the old one."""
     if "cache_mb" in config:
         os.environ["SPECTRA_DENSE_CACHE_MB"] = config["cache_mb"]
+        # The budget is resolved once, so a switch has to drop it.
         kt._CACHE_LIMIT = None
         kt._CACHE_SOURCE = None
     if "dense" in config:
         kt._DENSE_DTYPE = AB_DTYPES[config["dense"]]
     if "pin" in config:
         os.environ["SPECTRA_DENSE_PIN"] = config["pin"]
-    # The plan is derived from the budget and the policy, so clearing the memo is all a
-    # switch needs here; set_dense_working_set keeps the sizes it is derived from.
-    kt._PINNED = None
-    kt._PLAN_KEY = None
+    # The cache goes, so the next arm builds its copies at the dtype it asks for. The plan
+    # stays: it is keyed on the budget and the policy, so a switch of either rebuilds it.
+    # The conversion memo stays too: it is keyed on the input buffer and the dtype wanted,
+    # and a switch touches neither.
     kt._CACHE.clear()
     kt._CACHE_BYTES = 0
     kt._MERGED.clear()
-    kt._CONVERTED.clear()
 
 
 def config_ab(engine, specs, rounds, tokens, warmup, prompt):

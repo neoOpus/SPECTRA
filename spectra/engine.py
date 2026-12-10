@@ -1235,12 +1235,43 @@ class SpectraUniversalEngine:
             except Exception:
                 out_head = None
             if isinstance(out_head, SpectraFusedLinear) and out_head.packed_weight is not None:
-                # The head goes first: the pass reaches it last, so a first-come fill never
-                # leaves room for it, and it is the largest single weight to stream.
+                # The head goes first: a head with its own tensor is the weight the pass
+                # reaches last, so a first-come fill never leaves room for it, and it is the
+                # largest single weight to stream. A tied head shares the embedding's buffer,
+                # which the pass reaches first, and then the sort changes nothing.
                 head_key = id(out_head.packed_weight)
                 sizes.sort(key=lambda entry: entry[0] != head_key)
             set_dense_working_set(working_set, sizes)
             print(f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB")
+
+            # 7c. Optional prebuilt half copy. When the set does not fit the budget, the
+            # streamed weights can come from a half-precision file mapped into page cache
+            # instead of being unpacked block by block. Built once, reused on later loads,
+            # and skipped when the file would not fit the RAM left for page cache -- the
+            # 4-bit block path stays the fallback.
+            from spectra.kernels_torch import (build_fp16_mmap, cache_limit_bytes,
+                                               fp16_mmap_bytes, fp16_mmap_enabled,
+                                               fp16_mmap_path, _free_ram_bytes,
+                                               reserved_bytes)
+            if fp16_mmap_enabled() and working_set > cache_limit_bytes():
+                items, done = [], set()
+                for module in model.modules():
+                    if isinstance(module, SpectraFusedLinear) and module.packed_weight is not None:
+                        key = id(module.packed_weight)
+                        if key in done:
+                            continue
+                        done.add(key)
+                        items.append((key, module.packed_weight, module.scales, module.zeros))
+                need = fp16_mmap_bytes(items)
+                free = _free_ram_bytes()
+                if need and need + reserved_bytes() <= free:
+                    blob = build_fp16_mmap(fp16_mmap_path(trdc_path), items)
+                    if blob:
+                        print(f"[SPECTRA] Streamed weights served from {blob} "
+                              f"({need / (1024 ** 2):.0f} MiB at half precision)")
+                else:
+                    print(f"[SPECTRA] Half copy needs {need / (1024 ** 2):.0f} MiB, "
+                          f"{free / (1024 ** 2):.0f} MiB free: streaming 4-bit blocks instead")
 
         # 8. Universal RoPE Initialization across architectures
         for name, mod in model.named_modules():
@@ -1333,6 +1364,18 @@ class SpectraUniversalEngine:
         if plan.mode == 'HYBRID_DYNAMIC_OFFLOAD' and plan.cpu_layers > 0 and target_dev.type == 'cuda':
             engine.offloader = PingPongLayerOffloader(model=model, gpu_layers=plan.gpu_layers, target_device=target_dev)
             print(f"HYBRID_DYNAMIC_OFFLOAD active: {plan.gpu_layers} layers in VRAM, {plan.cpu_layers} layers pipelined via 2-Slot Ping-Pong DMA buffer.")
+
+        # Background warm-up. The dense copies this budget keeps are built by the first
+        # pass; building them here means the first chat turn finds them instead of paying
+        # for them while someone waits. The first forward joins the thread, so a turn that
+        # arrives early waits for the rest rather than building them twice.
+        if target_dev.type == 'cpu' and os.environ.get(
+                "SPECTRA_WARMUP", "1").strip().lower() not in ("0", "false", "no"):
+            import threading
+            engine._warm_done = threading.Event()
+            engine._warm_thread = threading.Thread(
+                target=engine._warm_dense_cache, name="spectra-dense-warmup", daemon=True)
+            engine._warm_thread.start()
         return engine
 
     @property
@@ -1616,6 +1659,27 @@ class SpectraUniversalEngine:
         """
         self._stop_requested = True
 
+    def _warm_dense_cache(self) -> None:
+        """Build the resident dense copies on one pass, off the chat thread.
+
+        The same call the forward makes, so this is not extra work: it is the first turn's
+        work, moved earlier. A failure here must never fail the load, and the event is set
+        either way so the first forward cannot hang.
+        """
+        from spectra.kernels_torch import _dense_weight
+        try:
+            for module in self.model.modules():
+                if isinstance(module, SpectraFusedLinear) and module.packed_weight is not None:
+                    _dense_weight(
+                        module.packed_weight, module.scales, module.zeros,
+                        module.outlier_idx if module.enable_hdsq else None,
+                        module.outlier_weight if module.enable_hdsq else None,
+                    )
+        except Exception:
+            pass
+        finally:
+            self._warm_done.set()
+
     def _prefill_forward(self, input_ids, past_key_values, cache_position=None, attention_mask=None, position_ids=None):
         """
         Memory-safe prefill forward pass:
@@ -1625,6 +1689,10 @@ class SpectraUniversalEngine:
         """
         if self.model is None:
             raise RuntimeError("Engine model is not loaded or has been unloaded.")
+
+        warm = getattr(self, "_warm_done", None)
+        if warm is not None:
+            warm.wait()
 
         extra = {}
         if attention_mask is not None:
