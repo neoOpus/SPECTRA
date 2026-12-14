@@ -37,12 +37,10 @@ GROUP_SIZE = 32
 # the least recently used entries are dropped to make room.
 #
 # The dense copy the cache prefers. It is not always the copy it keeps: half precision
-# halves what the cache holds and the write that builds it, and on this CPU it is also
-# slower to project -- over the 169-projection decode pass it takes 145 ms against 114 as
-# fp32, in an alternating nine-round A/B where 8 of the 9 rounds were slower in fp16
-# (1.27x), and the 151936 x 896 head 29 against 24 (1.18x) -- so it is the fallback for a
-# weight whose fp32 copy cannot stay resident, not the store. _dense_weight picks per
-# weight, and the loader budgets the working set in these bytes.
+# halves what the cache holds and the write that builds it, but it is the slower copy to
+# project with, so it is the fallback for a weight whose fp32 copy cannot stay resident,
+# not the store. _dense_weight picks per weight and holds the numbers; the loader budgets
+# the working set in these bytes.
 _DENSE_DTYPE = torch.float32
 
 # The budget follows the machine instead of a fixed 8 GiB, which was both too
@@ -538,16 +536,15 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # number. The half GEMV on its own is slower -- an alternating nine-round A/B over
         # the 169 projections found 8 of 9 rounds slower in fp16 (145 ms against 114,
         # 1.27x; 29 against 24 for the head) -- but that measures a projection, not a pass.
-        # A pass moves half the bytes and comes out level: two interleaved runs at 1364 MiB
-        # against a 2000 MiB fp32 whole-set reference put it at 0.98x by minimum, and at
-        # 1.01x, 1.01x and 1.06x on the quiet rounds (274-298 ms on both arms). The rounds
-        # that read otherwise are 2-3x stalls on whichever arm follows a rebuild: one run
-        # put two on the reference (0.26x, median 0.81x), the next put two on the fp16 arm
-        # (3.12x, median 1.06x), so the ratio tracks the host, not the dtype. The 0.81x
-        # this note used to quote was the median of the first of those runs and does not
-        # reproduce; the 1.09-1.17x it recorded before that compared a 131 ms pass from
-        # one session with 154 and 142 ms arms from another. What fp16 buys is 942 MiB of
-        # resident weights against 1884.
+        # A pass moves half the bytes, and the sign of that comparison follows the host
+        # state, not the dtype. One interleaved run at 1364 MiB against a 2000 MiB fp32
+        # whole-set reference read 0.98x at its best and 0.81x as its median, with 0.26x on
+        # the round that followed a rebuild: fp16 faster, but two 2-3x stalls sat on the
+        # reference arm there. Quiet rounds read slower -- 1.01x, 1.01x and 1.06x in two
+        # interleaved runs (274-298 ms on both arms), and 1.08x, 1.14x and 1.28x in a later
+        # three-arm rotation (medians 250 ms at 2000, 285 at 1364, 314 at 900 MiB). Both
+        # readings are of the same store, so neither is quoted as its cost. What fp16 buys
+        # is 942 MiB of resident weights against 1884.
         #
         # The tier is not bit-identical to the fp32 copy and must not be read as such: one
         # decode step of the 0.5B container with every weight at this dtype moves the
@@ -729,9 +726,9 @@ def _project(a: torch.Tensor, packed_w: torch.Tensor, scales: torch.Tensor, zero
         # rate (a 4864x896 layer takes 49 ms at 64 rows, 8.8 ms as fp32), so prefill casts
         # that one copy up for the call. Over a 64-token prefill of the 0.5B model that is
         # 1595 ms against 1222 all-fp32, where the half GEMM path took 4337. Single-token
-        # decode keeps the copy's own dtype: a half copy projects slower (145 ms for the
-        # 169 projections against 114 as fp32, 1.27x), which is the price of keeping a set
-        # resident that the fp32 budget cannot hold.
+        # decode keeps the copy's own dtype: a half copy projects slower (see the note in
+        # _dense_weight), which is the price of keeping a set resident that the fp32 budget
+        # cannot hold.
         weight = dense if single else dense.float()
         out = F.linear(x.to(weight.dtype), weight).float()
     if bias is not None:
