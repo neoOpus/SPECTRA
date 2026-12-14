@@ -1,4 +1,3 @@
-import ast
 import pathlib
 import unittest
 
@@ -10,7 +9,6 @@ SPECTRA_SRC = pathlib.Path(__file__).resolve().parent.parent / "spectra"
 KERNELS_SRC = SPECTRA_SRC / "kernels.py"
 ENGINE_SRC = SPECTRA_SRC / "engine.py"
 COMPRESSOR_SRC = SPECTRA_SRC / "compressor.py"
-GPU_WRAPPERS = ("fused_w4a16_gemv_hdsq", "batched_w4a16_gemm")
 
 try:
     from spectra.kernels import batched_w4a16_gemm, fused_w4a16_gemv_hdsq
@@ -18,38 +16,19 @@ except ImportError:  # triton ships only with the GPU path
     batched_w4a16_gemm = fused_w4a16_gemv_hdsq = None
 
 
-class TestKernelSignature(unittest.TestCase):
-    """Runs on any host: spectra.kernels needs triton, so the source is parsed instead."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.source = KERNELS_SRC.read_text(encoding="utf-8")
-        cls.tree = ast.parse(cls.source)
-
-    def test_wrappers_do_not_carry_marlin_layout(self):
-        defs = {n.name: n for n in ast.walk(self.tree) if isinstance(n, ast.FunctionDef)}
-        for name in GPU_WRAPPERS:
-            node = defs[name]
-            args = [a.arg for a in node.args.args + node.args.kwonlyargs]
-            self.assertNotIn("marlin_layout", args, f"{name} still declares marlin_layout")
-            used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-            used |= {k.arg for k in ast.walk(node) if isinstance(k, ast.keyword) and k.arg}
-            self.assertNotIn("marlin_layout", used, f"{name} still passes marlin_layout")
-
-    def test_marlin_layout_is_not_a_kernel_knob(self):
-        # Containers are marlin-packed (SpectraCompressor._quantize_chunk_group32), so the
-        # kernels read that layout unconditionally; there is no second layout to select.
-        self.assertNotIn("MARLIN_LAYOUT", self.source)
-
-
 class TestLayoutIsSingleSourced(unittest.TestCase):
-    """Containers are marlin-packed, so nothing may offer a second layout to select."""
+    """Containers are marlin-packed, so nothing may offer a second layout to select.
 
-    def test_the_engine_and_the_compressor_never_name_the_layout(self):
-        # A reinstated parameter, a metadata read or the manifest key all leave this name
-        # in one of the two files, so the four signatures need no separate check.
-        for path in (ENGINE_SRC, COMPRESSOR_SRC):
-            self.assertNotIn("marlin_layout", path.read_text(encoding="utf-8"),
+    Runs on any host: reading the source needs no triton, unlike importing spectra.kernels.
+    """
+
+    def test_no_module_names_the_layout_as_a_choice(self):
+        # A reinstated argument, a keyword, a metadata read or the manifest key all leave
+        # one of these two spellings in one of these three files, so one scan covers every
+        # signature. SpectraCompressor._quantize_chunk_group32 writes the layout always, so
+        # there is no second one to select.
+        for path in (KERNELS_SRC, ENGINE_SRC, COMPRESSOR_SRC):
+            self.assertNotIn("marlin_layout", path.read_text(encoding="utf-8").lower(),
                              f"{path.name} still names the layout as a choice")
 
 
