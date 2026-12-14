@@ -1232,17 +1232,14 @@ class SpectraUniversalEngine:
             # The sizes and the head let a budget under half the set keep the head and a
             # prefix of layers beside it, instead of only the weights the pass reaches
             # first -- which never includes the head, since the pass reaches it last.
-            try:
-                _, out_head = get_model_backbone_and_head(model)
-            except Exception:
-                out_head = None
-            if isinstance(out_head, SpectraFusedLinear) and out_head.packed_weight is not None:
+            _, out_head = get_model_backbone_and_head(model)
+            head_buffer = getattr(out_head, "packed_weight", None)
+            if head_buffer is not None:
                 # The head goes first: a head with its own tensor is the weight the pass
                 # reaches last, so a first-come fill never leaves room for it, and it is the
                 # largest single weight to stream. A tied head shares the embedding's buffer,
                 # which the pass reaches first, and then the sort changes nothing.
-                head_key = id(out_head.packed_weight)
-                sizes.sort(key=lambda entry: entry[0] != head_key)
+                sizes.sort(key=lambda entry: entry[0] != id(head_buffer))
             set_dense_working_set(working_set, sizes)
             print(f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB")
             # The tier is settled from the working set recorded just above and the budget
