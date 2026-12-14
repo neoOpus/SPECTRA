@@ -5,6 +5,7 @@
     python -m spectra.bench --model ... --tokens 20 --ops
     python -m spectra.bench --model ... --tokens 12 --repeat 3 --json ledger.json
     python -m spectra.bench --model ... --tokens 12 --ab cache_mb=1400 --ab cache_mb=1
+    python -m spectra.bench --model ... --tokens 12 --ab pin=size --ab pin=pass
 
 Timings wrap the engine's own call sites (model_forward_step, the weight
 projection, sampling penalties, sample_token, tokenizer.decode), so no engine
@@ -817,24 +818,35 @@ def parse_config(spec):
     return config
 
 
+# What the process loaded with, read on the first switch: the value each key falls back to
+# when an arm omits it, so an arm cannot inherit the previous one's budget or policy while
+# its label says nothing about them.
+_LOADED = {}
+
+
 def apply_config(config):
-    """Switch configuration and drop the copies built under the old one."""
+    """Switch configuration and drop the copies and the plan built under the old one."""
+    if not _LOADED:
+        _LOADED.update(limit=kt.cache_limit_bytes(), source=kt._CACHE_SOURCE,
+                       dense=kt._DENSE_DTYPE, pin=os.environ.get("SPECTRA_DENSE_PIN"))
     if "cache_mb" in config:
         os.environ["SPECTRA_DENSE_CACHE_MB"] = config["cache_mb"]
         # The budget is resolved once, so a switch has to drop it.
         kt._CACHE_LIMIT = None
         kt._CACHE_SOURCE = None
-    if "dense" in config:
-        kt._DENSE_DTYPE = AB_DTYPES[config["dense"]]
-    if "pin" in config:
-        os.environ["SPECTRA_DENSE_PIN"] = config["pin"]
-    # The cache goes, so the next arm builds its copies at the dtype it asks for. The plan
-    # stays: it is keyed on the budget and the policy, so a switch of either rebuilds it.
-    # The conversion memo stays too: it is keyed on the input buffer and the dtype wanted,
-    # and a switch touches neither.
-    kt._CACHE.clear()
-    kt._CACHE_BYTES = 0
-    kt._MERGED.clear()
+    else:
+        os.environ.pop("SPECTRA_DENSE_CACHE_MB", None)
+        kt._CACHE_LIMIT, kt._CACHE_SOURCE = _LOADED["limit"], _LOADED["source"]
+    kt._DENSE_DTYPE = AB_DTYPES[config["dense"]] if "dense" in config else _LOADED["dense"]
+    pin = config.get("pin", _LOADED["pin"])
+    if pin is None:
+        os.environ.pop("SPECTRA_DENSE_PIN", None)
+    else:
+        os.environ["SPECTRA_DENSE_PIN"] = pin
+    # The copies and the plan go together, so the next arm builds at the dtype it asks for
+    # and fills under the budget it resolves. The conversion memo stays: it is keyed on the
+    # input buffer and the dtype wanted, and a switch changes neither.
+    kt.drop_copies()
 
 
 def config_ab(engine, specs, rounds, tokens, warmup, prompt):

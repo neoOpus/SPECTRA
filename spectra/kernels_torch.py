@@ -211,6 +211,20 @@ def pinned_keys() -> Optional[set]:
     return _PINNED
 
 
+def drop_copies() -> None:
+    """Drop every cached copy, and the plan derived against the budget in force.
+
+    bench.py's A/B switch calls this between arms. The plan goes with the copies because a
+    fill never evicts: a set derived for another arm's budget would keep weights this arm
+    cannot pay for, and the next arm derives its own against the budget it resolves.
+    """
+    global _CACHE_BYTES, _PINNED, _PLAN_KEY
+    _CACHE.clear()
+    _CACHE_BYTES = 0
+    _MERGED.clear()
+    _PINNED, _PLAN_KEY = None, None
+
+
 # The probe picks the tier, so it is not one read. Another process can hold a few
 # hundred MiB for as long as a file copy takes, and a read that catches it resolves a
 # smaller budget -- and so a different tier -- on that run alone. Five spaced reads
