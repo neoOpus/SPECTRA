@@ -1213,7 +1213,9 @@ class SpectraUniversalEngine:
         # is: a budget just under the set is the worst case it can land in, since the pass is
         # sequential and an evicting LRU keeps only the tail of it.
         if plan.target_device == 'cpu':
-            from spectra.kernels_torch import dense_element_bytes, set_dense_working_set
+            from spectra.kernels_torch import (cache_limit_bytes, cache_tier_note,
+                                               dense_element_bytes,
+                                               set_dense_working_set)
             dense_elem = dense_element_bytes()
             seen_weights = set()
             working_set = 0
@@ -1243,6 +1245,10 @@ class SpectraUniversalEngine:
                 sizes.sort(key=lambda entry: entry[0] != head_key)
             set_dense_working_set(working_set, sizes)
             print(f"[SPECTRA] Dense weight working set: {working_set / (1024 ** 2):.0f} MiB")
+            # The tier is settled from the working set recorded just above and the budget
+            # resolved at step 4b, which are the two figures the cache itself branches on.
+            print(f"[SPECTRA] Dense weight cache tier: {cache_tier_note()} "
+                  f"(budget {cache_limit_bytes() / (1024 ** 2):.0f} MiB)")
 
             # 7c. Optional prebuilt half copy. When the set does not fit the budget, the
             # streamed weights can come from a half-precision file mapped into page cache

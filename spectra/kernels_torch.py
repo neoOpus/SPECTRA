@@ -22,6 +22,7 @@ stream, so pinning it first leaves the budget to rebuild the rest every token.
 """
 
 import os
+import time
 from collections import OrderedDict
 from typing import Optional
 
@@ -135,10 +136,9 @@ def set_dense_working_set(total_bytes: int, sizes: Optional[list] = None) -> Non
     global _WORKING_SET_BYTES, _PLAN_SIZES, _PLAN_KEY
     _WORKING_SET_BYTES = max(0, int(total_bytes))
     _PLAN_SIZES = None if sizes is None else [(int(key), int(size)) for key, size in sizes]
-    # New sizes supersede any plan. The memo keys on the budget and the policy only, so it
-    # is reset here instead of carrying id(_PLAN_SIZES) in the key to notice by itself; the
-    # first weight to ask derives it against the budget in force then. The policy is read
-    # here so a bad SPECTRA_DENSE_PIN fails the load, not the first decode step.
+    # New sizes supersede any plan, so the memo goes; the first weight to ask derives it
+    # against the budget in force then. The policy is read here so a bad SPECTRA_DENSE_PIN
+    # fails the load, not the first decode step.
     _PLAN_KEY = None
     pin_mode()
 
@@ -179,46 +179,63 @@ def pinned_keys() -> Optional[set]:
 
     None means the fill is first-come: no sizes were recorded, or the policy is `pass`.
     A plan that differs from the last one trims the cache to itself (_trim), because the
-    fill branch never evicts a pinned weight: weights kept for a larger budget would be
-    served and spend the budget twice -- which is what switching SPECTRA_DENSE_CACHE_MB
-    between A/B arms produced (9 of 9 weights kept at a 2 MiB load-time budget, 1662976
-    bytes cached against 1048576 after the switch to 1 MiB, 614400 over). The result is
-    memoised on the budget and the policy, the only two inputs it is made from.
+    fill never evicts a pinned weight: a copy kept for a larger budget would be served and
+    spend the budget twice. Memoised on the budget and the policy, its only two inputs.
     """
     global _PINNED, _PLAN_KEY
-    mode = pin_mode()
     if _PLAN_SIZES is None:
         _PINNED, _PLAN_KEY = None, None
         return None
-    limit = cache_limit_bytes()
-    # plan_key, not key: the loop below binds `key`, and with the same name here the memo
-    # stored the last weight's id, so every call rebuilt the plan (114 us of a 207 us hit).
+    limit, mode = cache_limit_bytes(), pin_mode()
     plan_key = (limit, mode)
     if _PLAN_KEY == plan_key:
         return _PINNED
     if mode == "pass":
-        # The pass policy derives no set: a fill keeps whatever it reaches first, so the
-        # budget is the whole of its plan.
-        _PINNED, _PLAN_KEY = None, plan_key
+        # The pass policy derives no set: a fill keeps what it reaches first, so the budget
+        # is the whole of its plan and the tail is what a fill starting now would not reach.
+        _PINNED = None
         _trim(limit)
-        return None
-    pinned, held = set(), 0
-    # Walked in the order the caller gave, head first. A weight whose half copy cannot fit
-    # the budget on its own is skipped, head or not -- the must-fit rule outranks the plan.
-    for weight_key, dense_bytes in _PLAN_SIZES:
-        if weight_key in pinned:
-            continue
-        half = dense_bytes // 2
-        if held + half <= limit:
-            pinned.add(weight_key)
-            held += half
-    _PINNED, _PLAN_KEY = pinned, plan_key
-    _trim(limit, pinned)
-    return pinned
+    else:
+        pinned, held = set(), 0
+        # Walked in the order the caller gave, head first, every weight as a half copy: one
+        # whose half copy cannot fit the budget on its own is skipped, head or not, because
+        # the must-fit rule outranks the plan. The loader passes one entry per buffer.
+        for weight_key, dense_bytes in _PLAN_SIZES:
+            half = dense_bytes // 2
+            if held + half <= limit:
+                pinned.add(weight_key)
+                held += half
+        _PINNED = pinned
+        _trim(limit, pinned)
+    _PLAN_KEY = plan_key
+    return _PINNED
 
 
-def _free_ram_bytes() -> int:
-    return psutil.virtual_memory().available
+# The probe picks the tier, so it is not one read. Another process can hold a few
+# hundred MiB for as long as a file copy takes, and a read that catches it resolves a
+# smaller budget -- and so a different tier -- on that run alone. Five spaced reads
+# reduced to the median ignore a spike in either direction. The step then keeps the last
+# digits of jitter from moving the budget across a boundary that sits a few MiB away:
+# 941 and 942 MiB are one tier here, 942 and 943 are two.
+_FREE_RAM_READS = 5
+_FREE_RAM_INTERVAL = 0.03
+_FREE_RAM_STEP = 64 * 1024 ** 2
+
+
+def _free_ram_bytes(reads: int = _FREE_RAM_READS,
+                    interval: float = _FREE_RAM_INTERVAL) -> int:
+    """Free RAM at load: the median of spaced reads, rounded down to the step.
+
+    Rounded down, so the figure never promises bytes that were not free. The budget
+    that spends it is resolved once, before the weights are read.
+    """
+    values = []
+    for index in range(max(1, reads)):
+        if index:
+            time.sleep(interval)
+        values.append(psutil.virtual_memory().available)
+    values.sort()
+    return values[len(values) // 2] // _FREE_RAM_STEP * _FREE_RAM_STEP
 
 
 def _cache_override() -> Optional[int]:
@@ -289,6 +306,39 @@ def cache_budget_note() -> str:
                 f"{_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB reserve and "
                 f"{_PACKED_BYTES / 1024 ** 3:.2f} GiB of packed weights)")
     return f"{limit / 1024 ** 3:.1f} GiB (free RAM less a {_WORKING_RESERVE_BYTES / 1024 ** 3:.1f} GiB reserve)"
+
+
+def _mib_note(nbytes: int) -> str:
+    """A byte gap for the log: whole MiB, and never `0 MiB` for a real gap.
+
+    1884 MiB against a 1884.27 MiB set is the case: the step is under a megabyte, and
+    `0 MiB more` reads as a bug rather than as the boundary it is.
+    """
+    mib = nbytes / 1024 ** 2
+    if 0 < mib < 1:
+        return "under 1 MiB"
+    return f"{mib:.0f} MiB"
+
+
+def cache_tier_note() -> Optional[str]:
+    """The tier the budget resolves to, and the cheapest way up from it.
+
+    Named from the two figures the cache branches on -- the recorded working set and
+    the resolved budget -- so the line cannot describe a tier the cache does not take.
+    None means no working set was recorded, and then the LRU decides alone.
+    """
+    if _WORKING_SET_BYTES is None:
+        return None
+    limit = cache_limit_bytes()
+    whole = _WORKING_SET_BYTES
+    half = whole // 2
+    if whole <= limit:
+        return "fp32 whole set (every weight resident at fp32); this is the top tier"
+    if half <= limit:
+        return (f"fp16 whole set (every weight resident at half precision); next tier up "
+                f"is the fp32 whole set, {_mib_note(whole - limit)} more budget")
+    return (f"fp16 partial (a prefix at half precision, the rest unpacked every token); "
+            f"next tier up is the fp16 whole set, {_mib_note(half - limit)} more budget")
 
 
 def require_dense_capacity(dense_bytes: int, model_name: str) -> None:
@@ -470,17 +520,20 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # instead of 1884 on this set, 169 of 169 weights resident at 1364 and 1300 MiB,
         # where the rule this replaces streamed 168 weights and took 678 ms (5.2x).
         #
-        # Its one pass is not a fixed ratio: the sign of it is host-state dependent, so a
-        # figure holds only inside the run that measured it, and the reference matters as
-        # much as the number. The half GEMV on its own is slower -- an alternating
-        # nine-round A/B over the 169 projections found 8 of 9 rounds slower in fp16
-        # (145 ms against 114, 1.27x; 29 against 24 for the head) -- but that measures a
-        # projection, not a pass. A pass can come out faster, because it moves half the
-        # bytes: at 1364 MiB the whole-set fp16 pass measured 0.81x of the same-run fp32
-        # reference. The 1.09-1.17x this note used to record came from comparing a 131 ms
-        # fully resident pass in one session against 154 and 142 ms arms in another, which
-        # is a difference of sessions and not of dtype. Quote the reference beside the
-        # number; what fp16 buys is 942 MiB of resident weights against 1884.
+        # Its one pass is not a fixed ratio, and the reference matters as much as the
+        # number. The half GEMV on its own is slower -- an alternating nine-round A/B over
+        # the 169 projections found 8 of 9 rounds slower in fp16 (145 ms against 114,
+        # 1.27x; 29 against 24 for the head) -- but that measures a projection, not a pass.
+        # A pass moves half the bytes and comes out level: two interleaved runs at 1364 MiB
+        # against a 2000 MiB fp32 whole-set reference put it at 0.98x by minimum, and at
+        # 1.01x, 1.01x and 1.06x on the quiet rounds (274-298 ms on both arms). The rounds
+        # that read otherwise are 2-3x stalls on whichever arm follows a rebuild: one run
+        # put two on the reference (0.26x, median 0.81x), the next put two on the fp16 arm
+        # (3.12x, median 1.06x), so the ratio tracks the host, not the dtype. The 0.81x
+        # this note used to quote was the median of the first of those runs and does not
+        # reproduce; the 1.09-1.17x it recorded before that compared a 131 ms pass from
+        # one session with 154 and 142 ms arms from another. What fp16 buys is 942 MiB of
+        # resident weights against 1884.
         #
         # The tier is not bit-identical to the fp32 copy and must not be read as such: one
         # decode step of the 0.5B container with every weight at this dtype moves the
@@ -530,14 +583,11 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # between the fp32 and half copies; rebuild at the dtype now wanted.
         _drop(key)
 
-    if fill:
-        # The plan decided membership above, before a cached copy could be served; this is
-        # the guard on the bytes it does pay for, checked before the unpack so a weight
-        # that cannot be kept costs no build. Without a plan the pass order decides.
-        if _CACHE_BYTES + nbytes > limit:
-            # The plan is sized to the budget, so this only fires when the recorded sizes
-            # or the cache disagree with it; either way a fill must not spend past the limit.
-            return None
+    # The plan decided membership above; this guards its total, checked before the unpack
+    # so a weight that cannot be kept costs no build. Under the pass policy the plan names
+    # nothing and this bound is the whole rule.
+    if fill and _CACHE_BYTES + nbytes > limit:
+        return None
 
     dense, merged = _build_dense(packed_w, scales, zeros, dtype, outlier_idx, outlier_w)
     # A fill evicts only what its plan does not name, which pinned_keys drops when the
