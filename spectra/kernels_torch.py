@@ -498,8 +498,8 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
 
     None means the copy would not fit the budget. A budget under the whole set keeps half
     precision, and the plan keeps the head and then what the budget reaches, streaming
-    the rest. Passing the outliers folds them into the
-    cached copy and records it in _MERGED, so the caller skips the separate projection.
+    the rest. Passing the outliers folds them into the cached copy and records it in
+    _MERGED, so the caller skips the separate projection.
     """
     global _CACHE_BYTES
 
@@ -526,7 +526,7 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     # the LRU, below.
     fill = _WORKING_SET_BYTES is not None and _WORKING_SET_BYTES > limit
     dtype = _DENSE_DTYPE
-    if fill:
+    if fill or dense_bytes > limit:
         # Half the bytes keep every weight resident, which is what makes this state worth
         # having, and pack twice the weights into the budget a fill has to spend: 942 MiB
         # instead of 1884 on this set, 169 of 169 weights resident at 1364 and 1300 MiB,
@@ -561,6 +561,10 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # cached-versus-streamed gap survives either. The end-to-end delta is pinned in
         # ulps of the output instead, by the head case in
         # test_the_half_precision_head_stays_within_one_ulp_of_the_fp32_logits.
+        #
+        # The per-weight fallback stays inside the same test: with no recorded footprint, a
+        # single weight between half and the whole budget is kept at half precision instead
+        # of streaming, and that is the only way it can be kept.
         dtype = torch.float16
     # Whatever is kept has to fit at all: the half copy when the preferred one is larger
     # than the whole budget, and nothing when even that is. With no recorded footprint this
@@ -568,8 +572,6 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     # matrices the budget could hold, which is the regression that started this work.
     if half_bytes > limit:
         return None
-    if dense_bytes > limit:
-        dtype = torch.float16
 
     nbytes = half_bytes if dtype is torch.float16 else dense_bytes
 
