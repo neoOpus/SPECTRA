@@ -366,7 +366,7 @@ def require_dense_capacity(dense_bytes: int, model_name: str) -> None:
     stream the rest, so it skips this check.
     """
     limit = cache_limit_bytes()
-    half_bytes = dense_bytes / 2
+    half_bytes = dense_bytes // 2
     if _CACHE_SOURCE == "override" or half_bytes <= limit:
         return
     total = psutil.virtual_memory().total
@@ -520,11 +520,15 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
     # two states and never to somewhere in between: the whole set at the preferred dtype,
     # or, once the recorded set exceeds it, the plan that set is kept by -- the head, then
     # a prefix at half precision, the rest streamed. A set small enough to be held whole
-    # at half is not a third state: the plan names every weight for it.
-    # A recorded set larger than the budget is the fill state: keep what the plan names at
-    # half precision, stream the rest. No recorded footprint means the whole-set rule and
-    # the LRU, below.
+    # at half is not a third state: the plan names every weight for it. No recorded
+    # footprint means the whole-set rule and the LRU.
     fill = _WORKING_SET_BYTES is not None and _WORKING_SET_BYTES > limit
+    # Whatever is kept has to fit at all: the half copy when the preferred one is larger
+    # than the whole budget, and nothing when even that is. A cap on top of it only
+    # streamed matrices the budget could hold, which is the regression that started this
+    # work.
+    if half_bytes > limit:
+        return None
     dtype = _DENSE_DTYPE
     if fill or dense_bytes > limit:
         # Half the bytes keep every weight resident, which is what makes this state worth
@@ -563,15 +567,9 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         # test_the_half_precision_head_stays_within_one_ulp_of_the_fp32_logits.
         #
         # The per-weight fallback stays inside the same test: with no recorded footprint, a
-        # single weight between half and the whole budget is kept at half precision instead
-        # of streaming, and that is the only way it can be kept.
+        # single weight larger than the budget whose half copy still fits is kept at half
+        # precision instead of streaming, and that is the only way it can be kept.
         dtype = torch.float16
-    # Whatever is kept has to fit at all: the half copy when the preferred one is larger
-    # than the whole budget, and nothing when even that is. With no recorded footprint this
-    # is the whole rule and the LRU handles the rest -- a cap on top of it only streamed
-    # matrices the budget could hold, which is the regression that started this work.
-    if half_bytes > limit:
-        return None
 
     nbytes = half_bytes if dtype is torch.float16 else dense_bytes
 
