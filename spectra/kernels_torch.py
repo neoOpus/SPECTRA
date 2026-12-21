@@ -568,7 +568,7 @@ def _dense_weight(packed_w: torch.Tensor, scales: torch.Tensor, zeros: torch.Ten
         #
         # The per-weight fallback stays inside the same test: with no recorded footprint, a
         # single weight larger than the budget whose half copy still fits is kept at half
-        # precision instead of streaming, and that is the only way it can be kept.
+        # precision; without it the fp32 copy would be cached past the budget.
         dtype = torch.float16
 
     nbytes = half_bytes if dtype is torch.float16 else dense_bytes
