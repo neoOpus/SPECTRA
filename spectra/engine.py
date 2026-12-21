@@ -240,103 +240,6 @@ class GenerationResult:
 # 3. FRONTIER ACCELERATION INFRASTRUCTURE
 # =============================================================================
 
-def prompt_lookup_draft(input_ids: torch.Tensor, gamma: int = 3, min_ngram: int = 2) -> Optional[torch.Tensor]:
-    """
-    Ultra-fast (<0.1 ms) non-autoregressive prompt/context n-gram draft candidate generator.
-    Finds trailing n-gram match in previous tokens and extracts candidate continuations.
-    """
-    if input_ids.shape[-1] < min_ngram + 1:
-        return None
-    seq = input_ids[0].tolist()
-    seq_len = len(seq)
-    for n in range(min_ngram, 1, -1):
-        if seq_len < n:
-            continue
-        query = seq[-n:]
-        for i in range(seq_len - n - 1, -1, -1):
-            if seq[i:i + n] == query:
-                start = i + n
-                end = min(seq_len, start + gamma)
-                candidates = seq[start:end]
-                if candidates:
-                    return torch.tensor([candidates], dtype=input_ids.dtype, device=input_ids.device)
-    return None
-
-
-def speculative_enabled() -> bool:
-    """Whether generation runs the prompt-lookup verify pass.
-
-    SPECTRA_SPECULATIVE=1 turns it on. The pass drafts up to three tokens from an
-    n-gram match in the sequence so far, verifies all of them in one forward and rolls
-    the KV cache back to the last accepted token. Verification is greedy -- it compares
-    the model's argmax with the drafted token -- so the flag makes generation greedy
-    whatever the sampling knobs say; that is the standard trade for a draft that comes
-    from the sequence rather than from a smaller model.
-    """
-    return os.environ.get("SPECTRA_SPECULATIVE", "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def rollback_kv_cache(cache, num_tokens_to_remove: int):
-    """
-    Safely rolls back the KV cache by num_tokens_to_remove positions upon rejection of speculative tokens.
-    Guarantees 100% synchronization of seq_length, position IDs, cumulative_length, and tensor slices
-    across DynamicCache, Cache, SpectraQuantizedCache, and standard key/value caches.
-    """
-    if num_tokens_to_remove <= 0 or cache is None:
-        return
-
-    # 1. Layer-by-layer rollback
-    if hasattr(cache, "layers") and getattr(cache, "layers", None):
-        for layer in cache.layers:
-            if hasattr(layer, "crop"):
-                try:
-                    layer.crop(-num_tokens_to_remove)
-                    continue
-                except Exception:
-                    pass
-
-            if hasattr(layer, "cumulative_length"):
-                layer.cumulative_length = max(0, layer.cumulative_length - num_tokens_to_remove)
-
-            if hasattr(layer, "keys") and isinstance(layer.keys, torch.Tensor) and layer.keys.dim() >= 2:
-                if layer.keys.shape[-2] >= num_tokens_to_remove:
-                    layer.keys = layer.keys[..., :-num_tokens_to_remove, :]
-                else:
-                    layer.keys = torch.empty(0, dtype=layer.keys.dtype, device=layer.keys.device)
-
-            if hasattr(layer, "values") and isinstance(layer.values, torch.Tensor) and layer.values.dim() >= 2:
-                if layer.values.shape[-2] >= num_tokens_to_remove:
-                    layer.values = layer.values[..., :-num_tokens_to_remove, :]
-                else:
-                    layer.values = torch.empty(0, dtype=layer.values.dtype, device=layer.values.device)
-
-        if hasattr(cache, "_seen_tokens"):
-            cache._seen_tokens = max(0, cache._seen_tokens - num_tokens_to_remove)
-        return
-
-    # 2. Cache-level crop
-    if hasattr(cache, "crop"):
-        try:
-            cache.crop(-num_tokens_to_remove)
-            if hasattr(cache, "_seen_tokens"):
-                cache._seen_tokens = max(0, cache._seen_tokens - num_tokens_to_remove)
-            return
-        except Exception:
-            pass
-
-    # 3. Legacy key_cache / value_cache
-    if hasattr(cache, "key_cache") and hasattr(cache, "value_cache"):
-        for idx in range(len(cache.key_cache)):
-            k = cache.key_cache[idx]
-            v = cache.value_cache[idx]
-            if isinstance(k, torch.Tensor) and k.shape[-2] >= num_tokens_to_remove:
-                cache.key_cache[idx] = k[..., :-num_tokens_to_remove, :]
-            if isinstance(v, torch.Tensor) and v.shape[-2] >= num_tokens_to_remove:
-                cache.value_cache[idx] = v[..., :-num_tokens_to_remove, :]
-        if hasattr(cache, "_seen_tokens"):
-            cache._seen_tokens = max(0, cache._seen_tokens - num_tokens_to_remove)
-
-
 def get_model_backbone_and_head(model: Optional[nn.Module]) -> Tuple[Optional[nn.Module], Optional[nn.Module]]:
     """
     Universally extracts the core backbone module and language model head across all model families:
@@ -2003,83 +1906,21 @@ class SpectraUniversalEngine:
 
             with torch.no_grad():
                 while len(generated_ids) < max_new_tokens:
-                    remaining = max_new_tokens - len(generated_ids)
                     if getattr(self, 'offloader', None) is not None:
                         self.offloader.reset()
 
-                    # Pure verified autoregressive generation with sampling penalties
-                    speculative_success = False
-                    if False:
-                        curr_full_seq = torch.cat([
-                            inp.input_ids,
-                            torch.tensor([generated_ids], device=self.target_device, dtype=inp.input_ids.dtype)
-                        ], dim=-1)
-                        gamma = min(3, remaining - 1)
-                        draft_cands = prompt_lookup_draft(curr_full_seq, gamma=gamma, min_ngram=2)
-
-                        if draft_cands is not None and draft_cands.shape[1] > 0:
-                            K = draft_cands.shape[1]
-                            eval_input = torch.cat([cur_input, draft_cands], dim=-1)
-                            out = model_forward_step(self.model, eval_input, cache=past_kv)
-                            past_kv = getattr(out, 'past_key_values', getattr(out, 'cache_params', past_kv))
-                            eval_logits = getattr(out, 'logits', None)
-
-                            if eval_logits is not None and eval_logits.shape[1] > K:
-                                accepted_cands = []
-                                bonus_token = None
-                                num_rollback = K
-
-                                for j in range(K):
-                                    pred_j = eval_logits[0, j, :].argmax().item()
-                                    cand_j = draft_cands[0, j].item()
-                                    if pred_j == cand_j:
-                                        accepted_cands.append(cand_j)
-                                        if cand_j == self.tokenizer.eos_token_id:
-                                            num_rollback = K - (j + 1)
-                                            break
-                                    else:
-                                        bonus_token = pred_j
-                                        num_rollback = K - j
-                                        break
-                                else:
-                                    bonus_token = eval_logits[0, K, :].argmax().item()
-                                    num_rollback = 0
-
-                                if num_rollback > 0:
-                                    rollback_kv_cache(past_kv, num_rollback)
-
-                                hit_eos = False
-                                for tok in accepted_cands:
-                                    generated_ids.append(tok)
-                                    if tok == self.tokenizer.eos_token_id:
-                                        hit_eos = True
-                                        break
-
-                                if not hit_eos and bonus_token is not None and len(generated_ids) < max_new_tokens:
-                                    generated_ids.append(bonus_token)
-                                    cur_input = torch.tensor([[bonus_token]], device=self.target_device, dtype=torch.int64)
-                                    if bonus_token == self.tokenizer.eos_token_id:
-                                        hit_eos = True
-                                elif not hit_eos and accepted_cands:
-                                    cur_input = torch.tensor([[accepted_cands[-1]]], device=self.target_device, dtype=torch.int64)
-
-                                speculative_success = True
-                                if hit_eos:
-                                    break
-
-                    if not speculative_success:
-                        cur_step = prompt_len + len(generated_ids) - 1
-                        cur_pos = torch.tensor([cur_step], device=self.target_device, dtype=torch.int64)
-                        out = model_forward_step(self.model, cur_input, cache=past_kv, cache_pos=cur_pos)
-                        past_kv = getattr(out, 'past_key_values', getattr(out, 'cache_params', past_kv))
-                        step_logits = out.logits[:, -1, :].clone()
-                        step_logits = self.apply_sampling_penalties(step_logits, generated_ids, repetition_penalty, frequency_penalty, no_repeat_ngram_size)
-                        next_id = self.sample_token(step_logits, temperature=temperature, top_p=top_p, top_k=top_k)
-                        tok_val = next_id.item()
-                        generated_ids.append(tok_val)
-                        cur_input = next_id
-                        if tok_val in stop_ids:
-                            break
+                    cur_step = prompt_len + len(generated_ids) - 1
+                    cur_pos = torch.tensor([cur_step], device=self.target_device, dtype=torch.int64)
+                    out = model_forward_step(self.model, cur_input, cache=past_kv, cache_pos=cur_pos)
+                    past_kv = getattr(out, 'past_key_values', getattr(out, 'cache_params', past_kv))
+                    step_logits = out.logits[:, -1, :].clone()
+                    step_logits = self.apply_sampling_penalties(step_logits, generated_ids, repetition_penalty, frequency_penalty, no_repeat_ngram_size)
+                    next_id = self.sample_token(step_logits, temperature=temperature, top_p=top_p, top_k=top_k)
+                    tok_val = next_id.item()
+                    generated_ids.append(tok_val)
+                    cur_input = next_id
+                    if tok_val in stop_ids:
+                        break
 
             if self.target_device.type == 'cuda':
                 torch.cuda.synchronize()
@@ -2267,143 +2108,54 @@ class SpectraUniversalEngine:
 
         t_start_decode = time.perf_counter()
         cur_input = next_token
-        # Acceptance telemetry for the speculative pass, read after the run.
-        self._spec_stats = {"passes": 0, "drafted": 0, "accepted": 0}
-
         with torch.no_grad():
             while len(generated_ids) < max_new_tokens:
                 if getattr(self, '_stop_requested', False):
                     print(f"[SPECTRA] Force-stop detected at step {len(generated_ids)}.")
                     break
 
-                remaining = max_new_tokens - len(generated_ids)
                 if getattr(self, 'offloader', None) is not None:
                     self.offloader.reset()
 
-                # Pure verified autoregressive generation with sampling penalties
-                speculative_success = False
-                if speculative_enabled() and remaining > 1:
-                    curr_full_seq = torch.cat([
-                        inp.input_ids,
-                        torch.tensor([generated_ids], device=self.target_device, dtype=inp.input_ids.dtype)
-                    ], dim=-1)
-                    gamma = min(3, remaining - 1)
-                    draft_cands = prompt_lookup_draft(curr_full_seq, gamma=gamma, min_ngram=2)
+                if use_cuda_graph and graph is not None:
+                    static_in.copy_(cur_input)
+                    static_cache_pos.fill_(prompt_len + len(generated_ids) - 1)
+                    graph.replay()
+                    step_logits = static_out.logits[:, -1, :].clone()
+                else:
+                    cur_step = prompt_len + len(generated_ids) - 1
+                    cur_pos = torch.tensor([cur_step], device=self.target_device, dtype=torch.int64)
+                    out = model_forward_step(self.model, cur_input, cache=past_kv, cache_pos=cur_pos)
+                    past_kv = getattr(out, 'past_key_values', getattr(out, 'cache_params', past_kv))
+                    step_logits = out.logits[:, -1, :].clone()
 
-                    if draft_cands is not None and draft_cands.shape[1] > 0:
-                        K = draft_cands.shape[1]
-                        self._spec_stats["passes"] += 1
-                        self._spec_stats["drafted"] += K
-                        eval_input = torch.cat([cur_input, draft_cands], dim=-1)
-                        out = model_forward_step(self.model, eval_input, cache=past_kv)
-                        past_kv = getattr(out, 'past_key_values', getattr(out, 'cache_params', past_kv))
-                        eval_logits = getattr(out, 'logits', None)
+                step_logits = self.apply_sampling_penalties(step_logits, generated_ids, repetition_penalty, frequency_penalty, no_repeat_ngram_size)
+                next_id = self.sample_token(step_logits, temperature=temperature, top_p=top_p, top_k=top_k)
+                tok_id = next_id.item()
+                generated_ids.append(tok_id)
+                streamed_ids.append(tok_id)
+                cur_input = next_id
 
-                        if eval_logits is not None and eval_logits.shape[1] > K:
-                            accepted_cands = []
-                            bonus_token = None
-                            num_rollback = K
+                current_full = self.tokenizer.decode(streamed_ids, skip_special_tokens=False)
+                if not current_full.endswith('\ufffd'):
+                    tok_text = current_full[len(streamed_text):]
+                    streamed_text = current_full
+                else:
+                    tok_text = ""
+                is_eos = (tok_id in stop_ids)
 
-                            for j in range(K):
-                                pred_j = eval_logits[0, j, :].argmax().item()
-                                cand_j = draft_cands[0, j].item()
-                                if pred_j == cand_j:
-                                    accepted_cands.append(cand_j)
-                                    if cand_j in stop_ids:
-                                        num_rollback = K - (j + 1)
-                                        break
-                                else:
-                                    bonus_token = pred_j
-                                    num_rollback = K - j
-                                    break
-                            else:
-                                bonus_token = eval_logits[0, K, :].argmax().item()
-                                num_rollback = 0
+                elapsed = time.perf_counter() - t_start_decode
+                current_speed = (len(generated_ids) - 1) / elapsed if elapsed > 0 else 0.0
 
-                            self._spec_stats["accepted"] += len(accepted_cands)
-                            if num_rollback > 0:
-                                rollback_kv_cache(past_kv, num_rollback)
+                yield {
+                    "token": tok_text,
+                    "done": is_eos,
+                    "generated_count": len(generated_ids),
+                    "current_tok_per_sec": round(current_speed, 1)
+                }
 
-                            hit_eos = False
-                            newly_added = []
-                            for tok in accepted_cands:
-                                newly_added.append(tok)
-                                if tok in stop_ids:
-                                    hit_eos = True
-                                    break
-
-                            if not hit_eos and bonus_token is not None and len(generated_ids) + len(newly_added) < max_new_tokens:
-                                newly_added.append(bonus_token)
-                                cur_input = torch.tensor([[bonus_token]], device=self.target_device, dtype=torch.int64)
-                                if bonus_token in stop_ids:
-                                    hit_eos = True
-                            elif not hit_eos and newly_added:
-                                cur_input = torch.tensor([[newly_added[-1]]], device=self.target_device, dtype=torch.int64)
-
-                            for tok in newly_added:
-                                generated_ids.append(tok)
-                                streamed_ids.append(tok)
-                                current_full = self.tokenizer.decode(streamed_ids, skip_special_tokens=False)
-                                if not current_full.endswith('\ufffd'):
-                                    tok_text = current_full[len(streamed_text):]
-                                    streamed_text = current_full
-                                else:
-                                    tok_text = ""
-                                is_eos = (tok in stop_ids)
-                                elapsed = time.perf_counter() - t_start_decode
-                                current_speed = (len(generated_ids) - 1) / elapsed if elapsed > 0 else 0.0
-
-                                yield {
-                                    "token": tok_text,
-                                    "done": is_eos,
-                                    "generated_count": len(generated_ids),
-                                    "current_tok_per_sec": round(current_speed, 1)
-                                }
-
-                            speculative_success = True
-                            if hit_eos:
-                                break
-
-                if not speculative_success:
-                    if use_cuda_graph and graph is not None:
-                        static_in.copy_(cur_input)
-                        static_cache_pos.fill_(prompt_len + len(generated_ids) - 1)
-                        graph.replay()
-                        step_logits = static_out.logits[:, -1, :].clone()
-                    else:
-                        cur_step = prompt_len + len(generated_ids) - 1
-                        cur_pos = torch.tensor([cur_step], device=self.target_device, dtype=torch.int64)
-                        out = model_forward_step(self.model, cur_input, cache=past_kv, cache_pos=cur_pos)
-                        past_kv = getattr(out, 'past_key_values', getattr(out, 'cache_params', past_kv))
-                        step_logits = out.logits[:, -1, :].clone()
-
-                    step_logits = self.apply_sampling_penalties(step_logits, generated_ids, repetition_penalty, frequency_penalty, no_repeat_ngram_size)
-                    next_id = self.sample_token(step_logits, temperature=temperature, top_p=top_p, top_k=top_k)
-                    tok_id = next_id.item()
-                    generated_ids.append(tok_id)
-                    streamed_ids.append(tok_id)
-                    cur_input = next_id
-
-                    current_full = self.tokenizer.decode(streamed_ids, skip_special_tokens=False)
-                    if not current_full.endswith('\ufffd'):
-                        tok_text = current_full[len(streamed_text):]
-                        streamed_text = current_full
-                    else:
-                        tok_text = ""
-                    is_eos = (tok_id in stop_ids)
-
-                    elapsed = time.perf_counter() - t_start_decode
-                    current_speed = (len(generated_ids) - 1) / elapsed if elapsed > 0 else 0.0
-
-                    yield {
-                        "token": tok_text,
-                        "done": is_eos,
-                        "generated_count": len(generated_ids),
-                        "current_tok_per_sec": round(current_speed, 1)
-                    }
-
-                    if is_eos:
-                        break
+                if is_eos:
+                    break
 
         # Flush any trailing multi-byte sequence if not flushed
         final_full = self.tokenizer.decode(streamed_ids, skip_special_tokens=False)
