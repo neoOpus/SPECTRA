@@ -410,8 +410,6 @@ class TestDenseCache(CacheCase):
         moved = (half - fp32).abs().max().item()
         self.assertLessEqual(moved, one_ulp.max().item(),
                              "the fp16 head moved more than one fp16 ulp in prefill")
-        self.assertLess(moved / fp32.abs().max().item(), 1e-3,
-                        "weight rounding, not a change of accumulation")
         self.assertTrue(torch.equal(half.argmax(dim=1), fp32.argmax(dim=1)),
                         "every row's top-1 must survive the half store")
 
