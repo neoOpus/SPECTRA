@@ -57,7 +57,7 @@ if not __package__:
     _here = os.path.dirname(os.path.abspath(__file__))
     _root = os.path.dirname(_here)
     sys.path[:] = [p for p in sys.path
-                   if os.path.abspath(p or os.getcwd()) != _here]
+                   if os.path.abspath(p) != _here]
     if _root not in sys.path:
         sys.path.insert(0, _root)
 
